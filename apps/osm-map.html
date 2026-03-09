@@ -131,6 +131,37 @@
       font-size: 10px !important;
     }
 
+    /* Layer toggle control */
+    .layer-control {
+      display: flex;
+      flex-direction: column;
+      gap: 1px;
+    }
+
+    .layer-btn {
+      display: block;
+      width: 44px;
+      padding: 5px 0;
+      background: #111;
+      border: 1px solid #555;
+      color: #fff;
+      font-family: Consolas, monospace;
+      font-size: 11px;
+      text-align: center;
+      cursor: pointer;
+      letter-spacing: 0.05em;
+    }
+
+    .layer-btn.active {
+      background: #fff;
+      color: #000;
+      border-color: #fff;
+    }
+
+    .layer-btn:hover:not(.active) {
+      background: #333;
+    }
+
     /* Plane marker wrapper — no Leaflet default styling */
     .plane-icon {
       background: none;
@@ -140,7 +171,7 @@
 </head>
 <body>
   <header>
-    <h1>OSM Map</h1>
+    <h1>Map</h1>
     <span id="coords">32.7353° N, 117.1490° W — zoom 10</span>
   </header>
   <div id="map"></div>
@@ -178,10 +209,66 @@
       zoomControl: true,
     });
 
-    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
-      maxZoom: 19,
-      attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
-    }).addTo(map);
+    // ---------------------------------------------------------------------------
+    // Tile layers
+    // ---------------------------------------------------------------------------
+    const layers = {
+      osm: L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+        maxZoom: 19,
+        attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
+      }),
+      // ESRI World Imagery — free, no API key required
+      // Note: ESRI tile URL uses {z}/{y}/{x} order (y before x)
+      sat: L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {
+        maxZoom: 19,
+        attribution: 'Tiles &copy; Esri &mdash; Esri, i-cubed, USDA, USGS, AEX, GeoEye, Getmapping, Aerogrid, IGN, IGP, UPR-EGS, and the GIS User Community',
+      }),
+    };
+
+    let activeLayer = layers.osm;
+    layers.osm.addTo(map);
+
+    function setLayer(name) {
+      map.removeLayer(activeLayer);
+      activeLayer = layers[name];
+      activeLayer.addTo(map);
+      // Keep plane markers above the new tile layer
+      for (const entry of aircraft) {
+        entry.marker.bringToFront();
+      }
+    }
+
+    // Layer toggle control (top-left, below zoom buttons)
+    const LayerControl = L.Control.extend({
+      options: { position: 'topleft' },
+      onAdd() {
+        const container = L.DomUtil.create('div', 'layer-control');
+
+        const osmBtn = L.DomUtil.create('button', 'layer-btn active', container);
+        osmBtn.textContent = 'OSM';
+
+        const satBtn = L.DomUtil.create('button', 'layer-btn', container);
+        satBtn.textContent = 'SAT';
+
+        L.DomEvent.on(osmBtn, 'click', (e) => {
+          L.DomEvent.stopPropagation(e);
+          setLayer('osm');
+          osmBtn.classList.add('active');
+          satBtn.classList.remove('active');
+        });
+
+        L.DomEvent.on(satBtn, 'click', (e) => {
+          L.DomEvent.stopPropagation(e);
+          setLayer('sat');
+          satBtn.classList.add('active');
+          osmBtn.classList.remove('active');
+        });
+
+        return container;
+      },
+    });
+
+    new LayerControl().addTo(map);
 
     const coordsEl = document.getElementById('coords');
 
