@@ -37,16 +37,27 @@
   <br>
   <button id="extract-btn">Extract</button>
   <button id="export-btn" disabled>Export CSV</button>
+  <button id="clear-btn">Clear Output</button>
   <ul id="email-list"></ul>
 
   <script>
     const EMAIL_RE = /[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}/g;
-    let lastResults = [];
+    let accumulated = [];
+
+    function renderList() {
+      const list = document.getElementById('email-list');
+      list.innerHTML = '';
+      accumulated.forEach(function (email) {
+        const li = document.createElement('li');
+        li.textContent = email;
+        list.appendChild(li);
+      });
+      document.getElementById('export-btn').disabled = accumulated.length === 0;
+    }
 
     document.getElementById('extract-btn').addEventListener('click', function () {
       const text = document.getElementById('input').value;
       const matches = text.match(EMAIL_RE) || [];
-      const unique = [...new Set(matches.map(e => e.toLowerCase()))];
 
       const excludedDomains = document.getElementById('exclude-domains').value
         .split('\n')
@@ -58,29 +69,25 @@
         .map(e => e.trim().toLowerCase())
         .filter(e => e.length > 0);
 
-      lastResults = unique.filter(email => {
+      const incoming = matches.map(e => e.toLowerCase()).filter(email => {
         const domain = email.split('@')[1];
         return !excludedDomains.includes(domain) && !excludedEmails.includes(email);
       });
 
-      document.getElementById('export-btn').disabled = lastResults.length === 0;
+      const existingSet = new Set(accumulated);
+      incoming.forEach(email => existingSet.add(email));
+      accumulated = [...existingSet].sort();
 
-      const list = document.getElementById('email-list');
-      list.innerHTML = '';
+      renderList();
+    });
 
-      if (lastResults.length === 0) {
-        list.innerHTML = '<li>No email addresses found.</li>';
-      } else {
-        lastResults.forEach(function (email) {
-          const li = document.createElement('li');
-          li.textContent = email;
-          list.appendChild(li);
-        });
-      }
+    document.getElementById('clear-btn').addEventListener('click', function () {
+      accumulated = [];
+      renderList();
     });
 
     document.getElementById('export-btn').addEventListener('click', function () {
-      const csv = lastResults.join('\n');
+      const csv = accumulated.join('\n');
       const blob = new Blob([csv], { type: 'text/csv' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
