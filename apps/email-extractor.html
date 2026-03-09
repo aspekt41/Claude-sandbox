@@ -8,9 +8,10 @@
     #input-row { display: flex; gap: 1rem; }
     #input-row > div { display: flex; flex-direction: column; }
     #input-row > div:first-child { flex: 3; }
-    #input-row > div:last-child { flex: 1; }
+    #exclusions-col { flex: 1; gap: 0.5rem; }
     label { margin-bottom: 0.25rem; }
-    textarea { height: 200px; font-family: inherit; }
+    #input { height: 200px; font-family: inherit; }
+    #exclude-domains, #exclude-emails { height: 90px; font-family: inherit; }
     #email-list { list-style: none; padding: 0; margin-top: 0.5rem; }
     #email-list li { margin: 0.2rem 0; }
   </style>
@@ -22,9 +23,15 @@
       <label for="input">Input text</label>
       <textarea id="input" placeholder="Paste text here..."></textarea>
     </div>
-    <div>
-      <label for="exclusions">Excluded domain names</label>
-      <textarea id="exclusions" placeholder="nasa.gov&#10;example.com"></textarea>
+    <div id="exclusions-col">
+      <div style="display:flex;flex-direction:column">
+        <label for="exclude-domains">Excluded domain names</label>
+        <textarea id="exclude-domains" placeholder="nasa.gov&#10;example.com"></textarea>
+      </div>
+      <div style="display:flex;flex-direction:column">
+        <label for="exclude-emails">Excluded email addresses</label>
+        <textarea id="exclude-emails" placeholder="me@example.com"></textarea>
+      </div>
     </div>
   </div>
   <br>
@@ -41,14 +48,19 @@
       const matches = text.match(EMAIL_RE) || [];
       const unique = [...new Set(matches.map(e => e.toLowerCase()))];
 
-      const excluded = document.getElementById('exclusions').value
+      const excludedDomains = document.getElementById('exclude-domains').value
         .split('\n')
         .map(d => d.trim().toLowerCase())
         .filter(d => d.length > 0);
 
+      const excludedEmails = document.getElementById('exclude-emails').value
+        .split('\n')
+        .map(e => e.trim().toLowerCase())
+        .filter(e => e.length > 0);
+
       lastResults = unique.filter(email => {
         const domain = email.split('@')[1];
-        return !excluded.includes(domain);
+        return !excludedDomains.includes(domain) && !excludedEmails.includes(email);
       });
 
       document.getElementById('export-btn').disabled = lastResults.length === 0;
