@@ -43,7 +43,54 @@
     }
 
     #map {
+      flex: 2;
+      min-height: 0;
+    }
+
+    /* Aircraft table */
+    #aircraft-table-panel {
       flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      border-top: 1px solid #333;
+    }
+
+    #aircraft-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12px;
+    }
+
+    #aircraft-table th {
+      position: sticky;
+      top: 0;
+      background: #111;
+      color: #888;
+      font-weight: normal;
+      text-align: left;
+      padding: 6px 10px;
+      border-bottom: 1px solid #333;
+      letter-spacing: 0.05em;
+    }
+
+    #aircraft-table td {
+      padding: 5px 10px;
+      border-bottom: 1px solid #1a1a1a;
+      color: #ccc;
+      cursor: pointer;
+    }
+
+    #aircraft-table td:first-child {
+      color: #fff;
+    }
+
+    #aircraft-table tbody tr:hover td {
+      background: #1e1e1e;
+    }
+
+    #aircraft-table tbody tr.row-selected td {
+      background: #222;
+      color: #fff;
     }
 
     /* Context menu */
@@ -175,6 +222,24 @@
     <span id="coords">32.7353° N, 117.1490° W — zoom 10</span>
   </header>
   <div id="map"></div>
+
+  <!-- Aircraft table -->
+  <div id="aircraft-table-panel">
+    <table id="aircraft-table">
+      <thead>
+        <tr>
+          <th>CALLSIGN</th>
+          <th>LAT</th>
+          <th>LNG</th>
+          <th>ALT</th>
+          <th>HDG</th>
+          <th>SPD</th>
+          <th>PHASE</th>
+        </tr>
+      </thead>
+      <tbody id="aircraft-tbody"></tbody>
+    </table>
+  </div>
 
   <!-- Right-click context menu -->
   <div id="context-menu">
@@ -437,6 +502,34 @@
       return entry;
     }
 
+    function refreshTable() {
+      const tbody = document.getElementById('aircraft-tbody');
+      tbody.innerHTML = '';
+      for (const entry of aircraft) {
+        const m = entry.model;
+        const tr = document.createElement('tr');
+        if (entry === selectedAircraft) tr.classList.add('row-selected');
+        for (const text of [
+          m.callsign,
+          formatLat(m.lat),
+          formatLng(m.lng),
+          formatAlt(m.altitude),
+          `${Math.round(m.heading).toString().padStart(3, '0')}°`,
+          `${Math.round(m.speed)} kts`,
+          m.phase,
+        ]) {
+          const td = document.createElement('td');
+          td.textContent = text;
+          tr.appendChild(td);
+        }
+        tr.addEventListener('click', () => {
+          selectAircraft(entry);
+          map.setView([entry.model.lat, entry.model.lng]);
+        });
+        tbody.appendChild(tr);
+      }
+    }
+
     function refreshAllIcons() {
       for (const entry of aircraft) {
         entry.marker.setIcon(makePlaneIcon(entry.model.heading, entry === selectedAircraft));
@@ -447,6 +540,7 @@
       selectedAircraft = entry;
       refreshInfoPanel();
       refreshAllIcons();
+      refreshTable();
       document.getElementById('info-panel').style.display = 'block';
     }
 
@@ -468,6 +562,7 @@
         entry.marker.setIcon(makePlaneIcon(entry.model.heading, entry === selectedAircraft));
       }
       refreshInfoPanel();
+      refreshTable();
     }
 
     setInterval(tickAllAircraft, UPDATE_INTERVAL_MS);
@@ -478,6 +573,7 @@
     document.getElementById('panel-close').addEventListener('click', () => {
       selectedAircraft = null;
       refreshAllIcons();
+      refreshTable();
       document.getElementById('info-panel').style.display = 'none';
     });
 
@@ -535,6 +631,7 @@
           selectedAircraft = null;
           document.getElementById('info-panel').style.display = 'none';
         }
+        refreshTable();
       }
       hideContextMenu();
     });
