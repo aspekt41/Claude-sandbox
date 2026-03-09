@@ -179,6 +179,7 @@
   <!-- Right-click context menu -->
   <div id="context-menu">
     <button id="spawn-btn">Start aircraft here</button>
+    <button id="delete-btn">Delete aircraft</button>
   </div>
 
   <!-- Aircraft telemetry panel -->
@@ -318,7 +319,7 @@
     // does not rotate. Heading is shown by a separate course-vector line
     // extending from the symbol centre in the direction of travel.
     // ---------------------------------------------------------------------------
-    function makePlaneIcon(headingDeg) {
+    function makePlaneIcon(headingDeg, selected = false) {
       // 80×80 canvas; symbol centred at (40,40).
       // Course vector extends stickLen px from centre toward heading.
       const cx = 40, cy = 40;
@@ -327,12 +328,17 @@
       // In SVG: +y is down, so north (heading 0) is (sin=0, -cos=-1) → (0, -1)
       const sx = (cx + Math.sin(hdRad) * stickLen).toFixed(1);
       const sy = (cy - Math.cos(hdRad) * stickLen).toFixed(1);
+      // Dashed green selection border drawn outside the neutral frame
+      const selBorder = selected
+        ? `<rect x="21" y="21" width="38" height="38"
+                fill="none" stroke="#0f0" stroke-width="1.5" stroke-dasharray="4,3"/>`
+        : '';
 
       return L.divIcon({
         html: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 80" width="80" height="80">
           <!-- Course vector (drawn first so frame occludes its inner end) -->
           <line x1="${cx}" y1="${cy}" x2="${sx}" y2="${sy}"
-                stroke="#fff" stroke-width="1.5"/>
+                stroke="#fff" stroke-width="2.5"/>
           <!-- Neutral frame: square, semi-opaque fill so course line is hidden inside -->
           <rect x="26" y="26" width="28" height="28"
                 fill="rgba(0,0,0,0.78)" stroke="#fff" stroke-width="1.4"/>
@@ -344,6 +350,7 @@
           <!-- Horizontal stabiliser -->
           <polygon points="38.8,48.5 34,52.5 34,53.5 38.8,51.2 41.2,51.2 46,53.5 46,52.5 41.2,48.5"
                    fill="#fff"/>
+          ${selBorder}
         </svg>`,
         iconSize: [80, 80],
         iconAnchor: [40, 40],
@@ -420,15 +427,26 @@
       }).addTo(map);
 
       marker.on('click', () => selectAircraft(entry));
+      marker.on('contextmenu', (e) => {
+        L.DomEvent.stopPropagation(e);
+        showContextMenu(e.originalEvent.clientX, e.originalEvent.clientY, null, entry);
+      });
 
       const entry = { model, marker };
       aircraft.push(entry);
       return entry;
     }
 
+    function refreshAllIcons() {
+      for (const entry of aircraft) {
+        entry.marker.setIcon(makePlaneIcon(entry.model.heading, entry === selectedAircraft));
+      }
+    }
+
     function selectAircraft(entry) {
       selectedAircraft = entry;
       refreshInfoPanel();
+      refreshAllIcons();
       document.getElementById('info-panel').style.display = 'block';
     }
 
@@ -447,7 +465,7 @@
       for (const entry of aircraft) {
         entry.model.tick();
         entry.marker.setLatLng([entry.model.lat, entry.model.lng]);
-        entry.marker.setIcon(makePlaneIcon(entry.model.heading));
+        entry.marker.setIcon(makePlaneIcon(entry.model.heading, entry === selectedAircraft));
       }
       refreshInfoPanel();
     }
@@ -459,6 +477,7 @@
     // ---------------------------------------------------------------------------
     document.getElementById('panel-close').addEventListener('click', () => {
       selectedAircraft = null;
+      refreshAllIcons();
       document.getElementById('info-panel').style.display = 'none';
     });
 
@@ -467,10 +486,15 @@
     // ---------------------------------------------------------------------------
     const contextMenu   = document.getElementById('context-menu');
     const spawnBtn      = document.getElementById('spawn-btn');
-    let pendingSpawnPos = null;
+    const deleteBtn     = document.getElementById('delete-btn');
+    let pendingSpawnPos   = null;
+    let pendingDeleteEntry = null;
 
-    function showContextMenu(x, y, latlng) {
-      pendingSpawnPos = latlng;
+    function showContextMenu(x, y, latlng, entry = null) {
+      pendingSpawnPos    = latlng;
+      pendingDeleteEntry = entry;
+      spawnBtn.style.display  = entry ? 'none'  : 'block';
+      deleteBtn.style.display = entry ? 'block' : 'none';
       // Keep menu inside viewport
       const menuW = 180, menuH = 40;
       contextMenu.style.left = `${Math.min(x, window.innerWidth  - menuW - 4)}px`;
@@ -480,7 +504,8 @@
 
     function hideContextMenu() {
       contextMenu.style.display = 'none';
-      pendingSpawnPos = null;
+      pendingSpawnPos    = null;
+      pendingDeleteEntry = null;
     }
 
     map.on('contextmenu', (e) => {
@@ -496,6 +521,20 @@
       if (pendingSpawnPos) {
         const entry = spawnAircraft(pendingSpawnPos.lat, pendingSpawnPos.lng);
         selectAircraft(entry);
+      }
+      hideContextMenu();
+    });
+
+    deleteBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (pendingDeleteEntry) {
+        const idx = aircraft.indexOf(pendingDeleteEntry);
+        if (idx !== -1) aircraft.splice(idx, 1);
+        pendingDeleteEntry.marker.remove();
+        if (selectedAircraft === pendingDeleteEntry) {
+          selectedAircraft = null;
+          document.getElementById('info-panel').style.display = 'none';
+        }
       }
       hideContextMenu();
     });
