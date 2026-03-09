@@ -214,11 +214,200 @@
       background: none;
       border: none;
     }
+
+    /* Entity (WS) marker */
+    .entity-icon {
+      background: none;
+      border: none;
+    }
+
+    /* Toolbar */
+    #toolbar {
+      display: flex;
+      gap: 2px;
+    }
+
+    .tb-menu {
+      position: relative;
+    }
+
+    .tb-btn {
+      background: none;
+      border: none;
+      color: #ccc;
+      font-family: Consolas, monospace;
+      font-size: 13px;
+      padding: 3px 8px;
+      cursor: pointer;
+      letter-spacing: 0.04em;
+    }
+
+    .tb-btn:hover, .tb-btn.open {
+      background: #222;
+      color: #fff;
+    }
+
+    .tb-dropdown {
+      display: none;
+      position: absolute;
+      top: 100%;
+      left: 0;
+      background: #111;
+      border: 1px solid #555;
+      z-index: 9998;
+      min-width: 220px;
+    }
+
+    .tb-dropdown.open {
+      display: block;
+    }
+
+    .tb-dropdown button {
+      display: block;
+      width: 100%;
+      padding: 7px 12px;
+      background: none;
+      border: none;
+      color: #fff;
+      font-family: Consolas, monospace;
+      font-size: 12px;
+      text-align: left;
+      cursor: pointer;
+    }
+
+    .tb-dropdown button:hover {
+      background: #333;
+    }
+
+    .conn-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 12px;
+      border-bottom: 1px solid #222;
+      font-size: 12px;
+    }
+
+    .conn-url {
+      flex: 1;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      color: #aaa;
+    }
+
+    .conn-status { font-size: 10px; }
+    .conn-status.open       { color: #4f4; }
+    .conn-status.connecting { color: #fa0; }
+    .conn-status.closed     { color: #888; }
+    .conn-status.error      { color: #f44; }
+
+    .conn-disconnect {
+      background: none;
+      border: none;
+      color: #666;
+      font-family: Consolas, monospace;
+      font-size: 11px;
+      cursor: pointer;
+      padding: 0 2px;
+      flex-shrink: 0;
+    }
+
+    .conn-disconnect:hover { color: #fff; }
+
+    /* WS dialog */
+    #ws-dialog {
+      display: none;
+      position: fixed;
+      inset: 0;
+      background: rgba(0,0,0,0.6);
+      z-index: 10000;
+      align-items: center;
+      justify-content: center;
+    }
+
+    #ws-dialog.open {
+      display: flex;
+    }
+
+    #ws-dialog-inner {
+      background: #111;
+      border: 1px solid #555;
+      padding: 20px;
+      min-width: 340px;
+    }
+
+    #ws-dialog-inner h2 {
+      font-size: 13px;
+      font-weight: normal;
+      letter-spacing: 0.1em;
+      margin-bottom: 16px;
+      border-bottom: 1px solid #333;
+      padding-bottom: 8px;
+    }
+
+    .dialog-field {
+      margin-bottom: 12px;
+    }
+
+    .dialog-field label {
+      display: block;
+      font-size: 11px;
+      color: #888;
+      margin-bottom: 4px;
+      letter-spacing: 0.05em;
+    }
+
+    .dialog-field input, .dialog-field select {
+      width: 100%;
+      background: #000;
+      border: 1px solid #555;
+      color: #fff;
+      font-family: Consolas, monospace;
+      font-size: 12px;
+      padding: 6px 8px;
+    }
+
+    .dialog-actions {
+      display: flex;
+      gap: 8px;
+      justify-content: flex-end;
+      margin-top: 16px;
+    }
+
+    .dialog-actions button {
+      background: none;
+      border: 1px solid #555;
+      color: #fff;
+      font-family: Consolas, monospace;
+      font-size: 12px;
+      padding: 5px 14px;
+      cursor: pointer;
+    }
+
+    .dialog-actions button:hover { background: #333; }
+
+    .dialog-actions .btn-primary {
+      background: #fff;
+      color: #000;
+      border-color: #fff;
+    }
+
+    .dialog-actions .btn-primary:hover { background: #ccc; }
   </style>
 </head>
 <body>
   <header>
     <h1>Map</h1>
+    <nav id="toolbar">
+      <div class="tb-menu" id="network-menu">
+        <button class="tb-btn" id="network-btn">Network</button>
+        <div class="tb-dropdown" id="network-dropdown">
+          <!-- connection rows rendered by JS -->
+          <button id="add-ws-btn">Add WebSocket...</button>
+        </div>
+      </div>
+    </nav>
     <span id="coords">32.7353° N, 117.1490° W — zoom 10</span>
   </header>
   <div id="map"></div>
@@ -239,6 +428,28 @@
       </thead>
       <tbody id="aircraft-tbody"></tbody>
     </table>
+  </div>
+
+  <!-- WebSocket connection dialog -->
+  <div id="ws-dialog">
+    <div id="ws-dialog-inner">
+      <h2>ADD WEBSOCKET</h2>
+      <div class="dialog-field">
+        <label>URL</label>
+        <input type="text" id="ws-url-input" placeholder="ws://host:port/path" autocomplete="off"/>
+      </div>
+      <div class="dialog-field">
+        <label>BYTE ORDER</label>
+        <select id="ws-endian">
+          <option value="le">Little-endian (LE)</option>
+          <option value="be">Big-endian (BE)</option>
+        </select>
+      </div>
+      <div class="dialog-actions">
+        <button id="ws-cancel-btn">Cancel</button>
+        <button class="btn-primary" id="ws-connect-btn">Connect</button>
+      </div>
+    </div>
   </div>
 
   <!-- Right-click context menu -->
@@ -373,6 +584,49 @@
     }
 
     // ---------------------------------------------------------------------------
+    // ECEF → WGS84 LLA
+    // Bowring's method (closed-form, accurate to sub-millimetre)
+    // ---------------------------------------------------------------------------
+    function ecefToLla(x, y, z) {
+      const a   = 6378137.0;           // semi-major axis (m)
+      const e2  = 0.00669437999014;    // first eccentricity²
+      const b   = Math.sqrt(a * a * (1 - e2));
+      const ep2 = (a * a - b * b) / (b * b);
+
+      const p   = Math.sqrt(x * x + y * y);
+      const th  = Math.atan2(z * a, p * b);
+      const lat = Math.atan2(
+        z + ep2 * b * Math.pow(Math.sin(th), 3),
+        p - e2  * a * Math.pow(Math.cos(th), 3),
+      );
+      const lng    = Math.atan2(y, x);
+      const sinLat = Math.sin(lat);
+      const cosLat = Math.cos(lat);
+      const N      = a / Math.sqrt(1 - e2 * sinLat * sinLat);
+      const alt    = Math.abs(cosLat) > 1e-10
+        ? p / cosLat - N
+        : Math.abs(z) / Math.abs(sinLat) - N * (1 - e2);
+
+      return { lat: lat * 180 / Math.PI, lng: lng * 180 / Math.PI, alt };
+    }
+
+    // ---------------------------------------------------------------------------
+    // WS entity marker — filled circle with ID label
+    // ---------------------------------------------------------------------------
+    function makeEntityIcon(id) {
+      return L.divIcon({
+        html: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40" width="40" height="40">
+          <circle cx="20" cy="20" r="10" fill="rgba(0,0,0,0.82)" stroke="#fff" stroke-width="1.5"/>
+          <text x="20" y="24" text-anchor="middle"
+                font-family="Consolas,monospace" font-size="7" fill="#fff">${id}</text>
+        </svg>`,
+        iconSize: [40, 40],
+        iconAnchor: [20, 20],
+        className: 'entity-icon',
+      });
+    }
+
+    // ---------------------------------------------------------------------------
     // MIL-STD-2525C SNAPCF — Neutral Civilian Fixed-Wing Airliner
     //
     // Symbol is hand-rendered per the standard:
@@ -483,6 +737,35 @@
     const aircraft = [];  // { model: Aircraft, marker: L.Marker }
     let selectedAircraft = null;
 
+    // ---------------------------------------------------------------------------
+    // WebSocket entity manager
+    // id (Int32) → { lat, lng, alt (m), marker }
+    // ---------------------------------------------------------------------------
+    const wsEntities    = new Map();
+    const wsConnections = []; // { url, ws, littleEndian }
+
+    function updateWsEntity(id, lat, lng, alt) {
+      if (wsEntities.has(id)) {
+        const ent = wsEntities.get(id);
+        ent.lat = lat;
+        ent.lng = lng;
+        ent.alt = alt;
+        ent.marker.setLatLng([lat, lng]);
+      } else {
+        const marker = L.marker([lat, lng], {
+          icon: makeEntityIcon(id),
+          title: `ID ${id}`,
+          zIndexOffset: 500,
+        }).addTo(map);
+        marker.on('click', () => {
+          const e = wsEntities.get(id);
+          map.setView([e.lat, e.lng]);
+        });
+        wsEntities.set(id, { lat, lng, alt, marker });
+      }
+      refreshTable();
+    }
+
     function spawnAircraft(lat, lng) {
       const model  = new Aircraft(lat, lng);
       const marker = L.marker([model.lat, model.lng], {
@@ -505,8 +788,10 @@
     function refreshTable() {
       const tbody = document.getElementById('aircraft-tbody');
       tbody.innerHTML = '';
+
+      // Simulated aircraft rows
       for (const entry of aircraft) {
-        const m = entry.model;
+        const m  = entry.model;
         const tr = document.createElement('tr');
         if (entry === selectedAircraft) tr.classList.add('row-selected');
         for (const text of [
@@ -526,6 +811,26 @@
           selectAircraft(entry);
           map.setView([entry.model.lat, entry.model.lng]);
         });
+        tbody.appendChild(tr);
+      }
+
+      // WebSocket entity rows
+      for (const [id, ent] of wsEntities) {
+        const tr = document.createElement('tr');
+        for (const text of [
+          `#${id}`,
+          formatLat(ent.lat),
+          formatLng(ent.lng),
+          `${Math.round(ent.alt)} m`,
+          '--',
+          '--',
+          'ws',
+        ]) {
+          const td = document.createElement('td');
+          td.textContent = text;
+          tr.appendChild(td);
+        }
+        tr.addEventListener('click', () => map.setView([ent.lat, ent.lng]));
         tbody.appendChild(tr);
       }
     }
@@ -635,6 +940,151 @@
       }
       hideContextMenu();
     });
+
+    // ---------------------------------------------------------------------------
+    // Toolbar — Network menu
+    // ---------------------------------------------------------------------------
+    const networkBtn      = document.getElementById('network-btn');
+    const networkDropdown = document.getElementById('network-dropdown');
+
+    function statusClass(ws) {
+      switch (ws.readyState) {
+        case WebSocket.CONNECTING: return 'connecting';
+        case WebSocket.OPEN:       return 'open';
+        case WebSocket.CLOSED:     return 'closed';
+        default:                   return 'closed';
+      }
+    }
+
+    function statusDot(ws) {
+      return ws.readyState === WebSocket.OPEN ? '●' : '○';
+    }
+
+    function renderNetworkDropdown() {
+      // Clear existing connection rows (everything before the Add button)
+      const addBtn = document.getElementById('add-ws-btn');
+      while (networkDropdown.firstChild !== addBtn) {
+        networkDropdown.removeChild(networkDropdown.firstChild);
+      }
+      // Prepend one row per connection
+      for (let i = wsConnections.length - 1; i >= 0; i--) {
+        const conn = wsConnections[i];
+        const row  = document.createElement('div');
+        row.className = 'conn-row';
+
+        const dot = document.createElement('span');
+        dot.className = `conn-status ${statusClass(conn.ws)}`;
+        dot.textContent = statusDot(conn.ws);
+
+        const url = document.createElement('span');
+        url.className   = 'conn-url';
+        url.textContent = conn.url;
+
+        const dis = document.createElement('button');
+        dis.className   = 'conn-disconnect';
+        dis.textContent = '✕';
+        dis.title       = 'Disconnect';
+        dis.addEventListener('click', (e) => {
+          e.stopPropagation();
+          conn.ws.close();
+          wsConnections.splice(i, 1);
+          renderNetworkDropdown();
+          updateNetworkBtn();
+        });
+
+        row.append(dot, url, dis);
+        networkDropdown.insertBefore(row, addBtn);
+      }
+    }
+
+    function updateNetworkBtn() {
+      const open = wsConnections.filter(c => c.ws.readyState === WebSocket.OPEN).length;
+      networkBtn.textContent = open > 0 ? `Network (${open})` : 'Network';
+    }
+
+    networkBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const isOpen = networkDropdown.classList.toggle('open');
+      networkBtn.classList.toggle('open', isOpen);
+      if (isOpen) renderNetworkDropdown();
+    });
+
+    document.addEventListener('click', (e) => {
+      if (!document.getElementById('network-menu').contains(e.target)) {
+        networkDropdown.classList.remove('open');
+        networkBtn.classList.remove('open');
+      }
+    });
+
+    document.getElementById('add-ws-btn').addEventListener('click', (e) => {
+      e.stopPropagation();
+      networkDropdown.classList.remove('open');
+      networkBtn.classList.remove('open');
+      const dlg = document.getElementById('ws-dialog');
+      dlg.classList.add('open');
+      document.getElementById('ws-url-input').focus();
+    });
+
+    // ---------------------------------------------------------------------------
+    // WebSocket dialog
+    // ---------------------------------------------------------------------------
+    function closeWsDialog() {
+      document.getElementById('ws-dialog').classList.remove('open');
+    }
+
+    document.getElementById('ws-cancel-btn').addEventListener('click', closeWsDialog);
+
+    document.getElementById('ws-dialog').addEventListener('click', (e) => {
+      if (e.target === document.getElementById('ws-dialog')) closeWsDialog();
+    });
+
+    document.getElementById('ws-url-input').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') document.getElementById('ws-connect-btn').click();
+      if (e.key === 'Escape') closeWsDialog();
+    });
+
+    document.getElementById('ws-connect-btn').addEventListener('click', () => {
+      const url = document.getElementById('ws-url-input').value.trim();
+      if (!url) return;
+      const littleEndian = document.getElementById('ws-endian').value === 'le';
+      connectWebSocket(url, littleEndian);
+      document.getElementById('ws-url-input').value = '';
+      closeWsDialog();
+    });
+
+    // ---------------------------------------------------------------------------
+    // WebSocket connection
+    // ---------------------------------------------------------------------------
+    function connectWebSocket(url, littleEndian) {
+      let ws;
+      try {
+        ws = new WebSocket(url);
+      } catch (err) {
+        console.error('WebSocket open failed:', err);
+        return;
+      }
+      ws.binaryType = 'arraybuffer';
+
+      const conn = { url, ws, littleEndian };
+      wsConnections.push(conn);
+      updateNetworkBtn();
+
+      const refresh = () => { updateNetworkBtn(); if (networkDropdown.classList.contains('open')) renderNetworkDropdown(); };
+      ws.addEventListener('open',  refresh);
+      ws.addEventListener('close', refresh);
+      ws.addEventListener('error', refresh);
+
+      ws.addEventListener('message', (e) => {
+        if (!(e.data instanceof ArrayBuffer) || e.data.byteLength < 28) return;
+        const v  = new DataView(e.data);
+        const id = v.getInt32(0, conn.littleEndian);
+        const x  = v.getFloat64(4,  conn.littleEndian);
+        const y  = v.getFloat64(12, conn.littleEndian);
+        const z  = v.getFloat64(20, conn.littleEndian);
+        const { lat, lng, alt } = ecefToLla(x, y, z);
+        updateWsEntity(id, lat, lng, alt);
+      });
+    }
   </script>
 </body>
 </html>
