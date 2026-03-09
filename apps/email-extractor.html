@@ -5,14 +5,28 @@
   <title>Email Extractor</title>
   <style>
     body { font-family: Consolas, monospace; margin: 2rem; }
-    textarea { width: 100%; height: 200px; font-family: inherit; }
+    #input-row { display: flex; gap: 1rem; }
+    #input-row > div { display: flex; flex-direction: column; }
+    #input-row > div:first-child { flex: 3; }
+    #input-row > div:last-child { flex: 1; }
+    label { margin-bottom: 0.25rem; }
+    textarea { height: 200px; font-family: inherit; }
     #email-list { list-style: none; padding: 0; margin-top: 0.5rem; }
     #email-list li { margin: 0.2rem 0; }
   </style>
 </head>
 <body>
   <h1>Email Extractor</h1>
-  <textarea id="input" placeholder="Paste text here..."></textarea>
+  <div id="input-row">
+    <div>
+      <label for="input">Input text</label>
+      <textarea id="input" placeholder="Paste text here..."></textarea>
+    </div>
+    <div>
+      <label for="exclusions">Excluded domain names</label>
+      <textarea id="exclusions" placeholder="nasa.gov&#10;example.com"></textarea>
+    </div>
+  </div>
   <br>
   <button id="extract-btn">Extract</button>
   <ul id="email-list"></ul>
@@ -25,13 +39,23 @@
       const matches = text.match(EMAIL_RE) || [];
       const unique = [...new Set(matches.map(e => e.toLowerCase()))];
 
+      const excluded = document.getElementById('exclusions').value
+        .split('\n')
+        .map(d => d.trim().toLowerCase())
+        .filter(d => d.length > 0);
+
+      const filtered = unique.filter(email => {
+        const domain = email.split('@')[1];
+        return !excluded.includes(domain);
+      });
+
       const list = document.getElementById('email-list');
       list.innerHTML = '';
 
-      if (unique.length === 0) {
+      if (filtered.length === 0) {
         list.innerHTML = '<li>No email addresses found.</li>';
       } else {
-        unique.forEach(function (email) {
+        filtered.forEach(function (email) {
           const li = document.createElement('li');
           li.textContent = email;
           list.appendChild(li);
