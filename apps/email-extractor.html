@@ -29,10 +29,12 @@
   </div>
   <br>
   <button id="extract-btn">Extract</button>
+  <button id="export-btn" disabled>Export CSV</button>
   <ul id="email-list"></ul>
 
   <script>
     const EMAIL_RE = /[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}/g;
+    let lastResults = [];
 
     document.getElementById('extract-btn').addEventListener('click', function () {
       const text = document.getElementById('input').value;
@@ -44,23 +46,36 @@
         .map(d => d.trim().toLowerCase())
         .filter(d => d.length > 0);
 
-      const filtered = unique.filter(email => {
+      lastResults = unique.filter(email => {
         const domain = email.split('@')[1];
         return !excluded.includes(domain);
       });
 
+      document.getElementById('export-btn').disabled = lastResults.length === 0;
+
       const list = document.getElementById('email-list');
       list.innerHTML = '';
 
-      if (filtered.length === 0) {
+      if (lastResults.length === 0) {
         list.innerHTML = '<li>No email addresses found.</li>';
       } else {
-        filtered.forEach(function (email) {
+        lastResults.forEach(function (email) {
           const li = document.createElement('li');
           li.textContent = email;
           list.appendChild(li);
         });
       }
+    });
+
+    document.getElementById('export-btn').addEventListener('click', function () {
+      const csv = lastResults.join('\n');
+      const blob = new Blob([csv], { type: 'text/csv' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'emails.csv';
+      a.click();
+      URL.revokeObjectURL(url);
     });
   </script>
 </body>
