@@ -307,26 +307,46 @@
     }
 
     // ---------------------------------------------------------------------------
-    // Plane SVG icon — top-down silhouette, points north when heading = 0
+    // MIL-STD-2525C SNAPCF — Neutral Civilian Fixed-Wing Airliner
+    //
+    // Symbol is hand-rendered per the standard:
+    //   • Neutral affiliation  → square frame
+    //   • Air battle dimension → frame orientation horizontal
+    //   • CF (Civilian Fixed-Wing) → top-down airliner silhouette inside
+    //
+    // The aircraft silhouette is always nose-up (pointing north) — the frame
+    // does not rotate. Heading is shown by a separate course-vector line
+    // extending from the symbol centre in the direction of travel.
     // ---------------------------------------------------------------------------
-    function planeSVG() {
-      return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
-        <!-- fuselage -->
-        <ellipse cx="16" cy="16" rx="2.2" ry="11" fill="#111" stroke="#fff" stroke-width="1.2"/>
-        <!-- wings (centered at mid-fuselage) -->
-        <polygon points="2,19 30,19 16,13" fill="#111" stroke="#fff" stroke-width="0.8"/>
-        <!-- tail fins -->
-        <polygon points="10,25.5 22,25.5 16,22" fill="#111" stroke="#fff" stroke-width="0.8"/>
-      </svg>`;
-    }
-
     function makePlaneIcon(headingDeg) {
+      // 80×80 canvas; symbol centred at (40,40).
+      // Course vector extends stickLen px from centre toward heading.
+      const cx = 40, cy = 40;
+      const stickLen = 34;
+      const hdRad = headingDeg * Math.PI / 180;
+      // In SVG: +y is down, so north (heading 0) is (sin=0, -cos=-1) → (0, -1)
+      const sx = (cx + Math.sin(hdRad) * stickLen).toFixed(1);
+      const sy = (cy - Math.cos(hdRad) * stickLen).toFixed(1);
+
       return L.divIcon({
-        html: `<div style="transform:rotate(${headingDeg}deg);transform-origin:center;width:32px;height:32px;">
-                 ${planeSVG()}
-               </div>`,
-        iconSize: [32, 32],
-        iconAnchor: [16, 16],
+        html: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 80" width="80" height="80">
+          <!-- Course vector (drawn first so frame occludes its inner end) -->
+          <line x1="${cx}" y1="${cy}" x2="${sx}" y2="${sy}"
+                stroke="#fff" stroke-width="1.5"/>
+          <!-- Neutral frame: square, semi-opaque fill so course line is hidden inside -->
+          <rect x="26" y="26" width="28" height="28"
+                fill="rgba(0,0,0,0.78)" stroke="#fff" stroke-width="1.4"/>
+          <!-- Fuselage — narrow vertical bar, nose at top -->
+          <rect x="38.8" y="29" width="2.4" height="22" rx="1.2" fill="#fff"/>
+          <!-- Wings — swept-back, spanning frame width -->
+          <polygon points="38.8,37 27,45 27,46.2 38.8,42.5 41.2,42.5 53,46.2 53,45 41.2,37"
+                   fill="#fff"/>
+          <!-- Horizontal stabiliser -->
+          <polygon points="38.8,48.5 34,52.5 34,53.5 38.8,51.2 41.2,51.2 46,53.5 46,52.5 41.2,48.5"
+                   fill="#fff"/>
+        </svg>`,
+        iconSize: [80, 80],
+        iconAnchor: [40, 40],
         className: 'plane-icon',
       });
     }
