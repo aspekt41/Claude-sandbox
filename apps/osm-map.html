@@ -46,7 +46,82 @@
       flex: 1;
     }
 
-    /* Override Leaflet controls to match monospace style */
+    /* Context menu */
+    #context-menu {
+      position: fixed;
+      display: none;
+      background: #111;
+      border: 1px solid #555;
+      z-index: 9999;
+      min-width: 180px;
+    }
+
+    #context-menu button {
+      display: block;
+      width: 100%;
+      padding: 8px 12px;
+      background: none;
+      border: none;
+      color: #fff;
+      font-family: Consolas, monospace;
+      font-size: 13px;
+      text-align: left;
+      cursor: pointer;
+    }
+
+    #context-menu button:hover {
+      background: #333;
+    }
+
+    /* Aircraft info panel */
+    #info-panel {
+      position: fixed;
+      bottom: 24px;
+      right: 12px;
+      background: #111;
+      border: 1px solid #555;
+      padding: 12px 14px;
+      z-index: 9998;
+      display: none;
+      min-width: 200px;
+    }
+
+    #info-panel .panel-title {
+      font-size: 13px;
+      font-weight: bold;
+      margin-bottom: 8px;
+      border-bottom: 1px solid #333;
+      padding-bottom: 6px;
+      letter-spacing: 0.1em;
+    }
+
+    #info-panel .field {
+      font-size: 12px;
+      color: #ccc;
+      line-height: 1.8;
+    }
+
+    #info-panel .field span {
+      color: #fff;
+    }
+
+    #info-panel .close-btn {
+      position: absolute;
+      top: 6px;
+      right: 8px;
+      background: none;
+      border: none;
+      color: #888;
+      font-family: Consolas, monospace;
+      font-size: 14px;
+      cursor: pointer;
+    }
+
+    #info-panel .close-btn:hover {
+      color: #fff;
+    }
+
+    /* Leaflet style overrides */
     .leaflet-control-zoom a {
       font-family: Consolas, monospace !important;
     }
@@ -54,6 +129,12 @@
     .leaflet-control-attribution {
       font-family: Consolas, monospace !important;
       font-size: 10px !important;
+    }
+
+    /* Plane marker wrapper — no Leaflet default styling */
+    .plane-icon {
+      background: none;
+      border: none;
     }
   </style>
 </head>
@@ -64,12 +145,32 @@
   </header>
   <div id="map"></div>
 
+  <!-- Right-click context menu -->
+  <div id="context-menu">
+    <button id="spawn-btn">Start aircraft here</button>
+  </div>
+
+  <!-- Aircraft telemetry panel -->
+  <div id="info-panel">
+    <button class="close-btn" id="panel-close">x</button>
+    <div class="panel-title" id="panel-callsign">---</div>
+    <div class="field">
+      Lat&nbsp;&nbsp;<span id="panel-lat">--</span><br>
+      Lng&nbsp;&nbsp;<span id="panel-lng">--</span><br>
+      Alt&nbsp;&nbsp;<span id="panel-alt">--</span><br>
+      Hdg&nbsp;&nbsp;<span id="panel-hdg">--</span><br>
+      Spd&nbsp;&nbsp;<span id="panel-spd">--</span>
+    </div>
+  </div>
+
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
   <script>
-    // San Diego Zoo: 32.7353° N, 117.1490° W
-    // Zoom level 10 shows roughly a 50-mile radius
+    // ---------------------------------------------------------------------------
+    // Map setup
+    // ---------------------------------------------------------------------------
     const SAN_DIEGO_ZOO = [32.7353, -117.1490];
     const DEFAULT_ZOOM = 10;
+    const UPDATE_INTERVAL_MS = 6000;
 
     const map = L.map('map', {
       center: SAN_DIEGO_ZOO,
@@ -86,16 +187,211 @@
 
     function updateCoords() {
       const c = map.getCenter();
-      const lat = c.lat.toFixed(4);
-      const lng = c.lng.toFixed(4);
+      const lat = Math.abs(c.lat).toFixed(4);
+      const lng = Math.abs(c.lng).toFixed(4);
       const latDir = c.lat >= 0 ? 'N' : 'S';
       const lngDir = c.lng >= 0 ? 'E' : 'W';
-      coordsEl.textContent =
-        `${Math.abs(lat)}° ${latDir}, ${Math.abs(lng)}° ${lngDir} — zoom ${map.getZoom()}`;
+      coordsEl.textContent = `${lat}° ${latDir}, ${lng}° ${lngDir} — zoom ${map.getZoom()}`;
     }
 
     map.on('moveend', updateCoords);
     map.on('zoomend', updateCoords);
+
+    // ---------------------------------------------------------------------------
+    // Utility
+    // ---------------------------------------------------------------------------
+    function randomCallsign() {
+      const prefixes = ['UAL', 'DAL', 'SWA', 'AAL', 'SKW', 'FDX', 'UPS', 'JBU'];
+      const prefix = prefixes[Math.floor(Math.random() * prefixes.length)];
+      const num = Math.floor(100 + Math.random() * 8900);
+      return prefix + num;
+    }
+
+    function formatLat(lat) {
+      return `${Math.abs(lat).toFixed(4)}° ${lat >= 0 ? 'N' : 'S'}`;
+    }
+
+    function formatLng(lng) {
+      return `${Math.abs(lng).toFixed(4)}° ${lng >= 0 ? 'E' : 'W'}`;
+    }
+
+    function formatAlt(ft) {
+      return `${Math.round(ft).toLocaleString()} ft`;
+    }
+
+    // ---------------------------------------------------------------------------
+    // Plane SVG icon — top-down silhouette, points north when heading = 0
+    // ---------------------------------------------------------------------------
+    function planeSVG() {
+      return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+        <!-- fuselage -->
+        <ellipse cx="16" cy="16" rx="2.2" ry="11" fill="#111" stroke="#fff" stroke-width="1.2"/>
+        <!-- wings (centered at mid-fuselage) -->
+        <polygon points="2,19 30,19 16,13" fill="#111" stroke="#fff" stroke-width="0.8"/>
+        <!-- tail fins -->
+        <polygon points="10,25.5 22,25.5 16,22" fill="#111" stroke="#fff" stroke-width="0.8"/>
+      </svg>`;
+    }
+
+    function makePlaneIcon(headingDeg) {
+      return L.divIcon({
+        html: `<div style="transform:rotate(${headingDeg}deg);transform-origin:center;width:32px;height:32px;">
+                 ${planeSVG()}
+               </div>`,
+        iconSize: [32, 32],
+        iconAnchor: [16, 16],
+        className: 'plane-icon',
+      });
+    }
+
+    // ---------------------------------------------------------------------------
+    // Aircraft simulation
+    // ---------------------------------------------------------------------------
+    const KNOTS_TO_MS = 0.514444;
+    const METERS_PER_DEG_LAT = 111000;
+
+    class Aircraft {
+      constructor(lat, lng) {
+        this.callsign    = randomCallsign();
+        this.lat         = lat;
+        this.lng         = lng;
+        this.heading     = Math.random() * 360;          // degrees, 0 = north
+        this.speed       = 280 + Math.random() * 220;    // knots (280–500)
+        this.altitude    = 800 + Math.random() * 400;    // ft, start low
+        this.targetAlt   = 22000 + Math.random() * 13000; // cruise 22k–35k ft
+        this.phase       = 'climbing';                   // climbing | cruising
+        this.turnRate    = (Math.random() - 0.5) * 6;   // deg/tick bias (gentle curve)
+      }
+
+      // Called once per UPDATE_INTERVAL_MS tick
+      tick() {
+        // --- Altitude ---
+        if (this.phase === 'climbing') {
+          // ~2000 fpm → 200 ft per 6-second tick
+          this.altitude += 200 + Math.random() * 50;
+          if (this.altitude >= this.targetAlt) {
+            this.altitude = this.targetAlt;
+            this.phase = 'cruising';
+          }
+        } else {
+          // Slight altitude wandering in cruise (±150 ft)
+          this.altitude += (Math.random() - 0.5) * 150;
+          this.altitude = Math.max(this.targetAlt - 500, Math.min(this.targetAlt + 500, this.altitude));
+        }
+
+        // --- Heading (gradual turn with small random jitter) ---
+        this.heading += this.turnRate + (Math.random() - 0.5) * 4;
+        this.heading = (this.heading + 360) % 360;
+
+        // --- Position ---
+        const distM   = this.speed * KNOTS_TO_MS * (UPDATE_INTERVAL_MS / 1000);
+        const distDeg = distM / METERS_PER_DEG_LAT;
+        const rad     = (this.heading * Math.PI) / 180;
+        const cosLat  = Math.cos((this.lat * Math.PI) / 180);
+
+        this.lat += distDeg * Math.cos(rad);
+        this.lng += distDeg * Math.sin(rad) / cosLat;
+
+        // Wrap longitude to [-180, 180]
+        if (this.lng > 180)  this.lng -= 360;
+        if (this.lng < -180) this.lng += 360;
+      }
+    }
+
+    // ---------------------------------------------------------------------------
+    // Aircraft manager
+    // ---------------------------------------------------------------------------
+    const aircraft = [];  // { model: Aircraft, marker: L.Marker }
+    let selectedAircraft = null;
+
+    function spawnAircraft(lat, lng) {
+      const model  = new Aircraft(lat, lng);
+      const marker = L.marker([model.lat, model.lng], {
+        icon: makePlaneIcon(model.heading),
+        title: model.callsign,
+        zIndexOffset: 1000,
+      }).addTo(map);
+
+      marker.on('click', () => selectAircraft(entry));
+
+      const entry = { model, marker };
+      aircraft.push(entry);
+      return entry;
+    }
+
+    function selectAircraft(entry) {
+      selectedAircraft = entry;
+      refreshInfoPanel();
+      document.getElementById('info-panel').style.display = 'block';
+    }
+
+    function refreshInfoPanel() {
+      if (!selectedAircraft) return;
+      const m = selectedAircraft.model;
+      document.getElementById('panel-callsign').textContent = m.callsign;
+      document.getElementById('panel-lat').textContent = formatLat(m.lat);
+      document.getElementById('panel-lng').textContent = formatLng(m.lng);
+      document.getElementById('panel-alt').textContent = formatAlt(m.altitude);
+      document.getElementById('panel-hdg').textContent = `${Math.round(m.heading).toString().padStart(3, '0')}°`;
+      document.getElementById('panel-spd').textContent = `${Math.round(m.speed)} kts`;
+    }
+
+    function tickAllAircraft() {
+      for (const entry of aircraft) {
+        entry.model.tick();
+        entry.marker.setLatLng([entry.model.lat, entry.model.lng]);
+        entry.marker.setIcon(makePlaneIcon(entry.model.heading));
+      }
+      refreshInfoPanel();
+    }
+
+    setInterval(tickAllAircraft, UPDATE_INTERVAL_MS);
+
+    // ---------------------------------------------------------------------------
+    // Info panel close button
+    // ---------------------------------------------------------------------------
+    document.getElementById('panel-close').addEventListener('click', () => {
+      selectedAircraft = null;
+      document.getElementById('info-panel').style.display = 'none';
+    });
+
+    // ---------------------------------------------------------------------------
+    // Right-click context menu
+    // ---------------------------------------------------------------------------
+    const contextMenu   = document.getElementById('context-menu');
+    const spawnBtn      = document.getElementById('spawn-btn');
+    let pendingSpawnPos = null;
+
+    function showContextMenu(x, y, latlng) {
+      pendingSpawnPos = latlng;
+      // Keep menu inside viewport
+      const menuW = 180, menuH = 40;
+      contextMenu.style.left = `${Math.min(x, window.innerWidth  - menuW - 4)}px`;
+      contextMenu.style.top  = `${Math.min(y, window.innerHeight - menuH - 4)}px`;
+      contextMenu.style.display = 'block';
+    }
+
+    function hideContextMenu() {
+      contextMenu.style.display = 'none';
+      pendingSpawnPos = null;
+    }
+
+    map.on('contextmenu', (e) => {
+      showContextMenu(e.originalEvent.clientX, e.originalEvent.clientY, e.latlng);
+    });
+
+    // Dismiss on left-click anywhere on the page or map move
+    document.addEventListener('click', hideContextMenu);
+    map.on('movestart', hideContextMenu);
+
+    spawnBtn.addEventListener('click', (e) => {
+      e.stopPropagation(); // don't let document click handler swallow it first
+      if (pendingSpawnPos) {
+        const entry = spawnAircraft(pendingSpawnPos.lat, pendingSpawnPos.lng);
+        selectAircraft(entry);
+      }
+      hideContextMenu();
+    });
   </script>
 </body>
 </html>
