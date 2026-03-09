@@ -23,5 +23,11 @@ Name app files descriptively in kebab-case, e.g. `todo-list.html`, `color-picker
 
 - Prefer clean, readable code over clever one-liners
 - Vanilla JavaScript only — no frameworks, no libraries
-- CSS custom properties (variables) are encouraged for theming
 - Keep the file small enough that a human can read it top to bottom in one sitting
+
+## Visual Style (default, unless instructed otherwise)
+
+- Use as little CSS as possible — avoid decorative styling
+- Black and white color scheme; no colors unless asked
+- Monospaced font throughout (e.g. Consolas, monospace)
+- No CSS variables, shadows, gradients, or border-radius flourishes
