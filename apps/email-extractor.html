@@ -1,0 +1,161 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Email Extractor</title>
+  <style>
+    body { font-family: Consolas, monospace; margin: 2rem; }
+    #input-row { display: flex; gap: 1rem; }
+    #input-row > div { display: flex; flex-direction: column; }
+    #input-row > div:first-child { flex: 3; }
+    #exclusions-col { flex: 1; gap: 0.5rem; }
+    label { margin-bottom: 0.25rem; }
+    #input { height: 200px; font-family: inherit; }
+    #exclude-domains, #exclude-emails { height: 90px; font-family: inherit; }
+    #email-list { list-style: none; padding: 0; margin-top: 0.5rem; }
+    #email-list li { margin: 0.2rem 0; }
+    #instructions { margin-bottom: 1.5rem; max-width: 60ch; }
+    #instructions p { margin: 0.4rem 0; }
+  </style>
+</head>
+<body>
+  <h1>Email Extractor</h1>
+
+  <div id="instructions">
+    <p>Paste any block of text into the input area and click <strong>Extract</strong> to pull out all email addresses found in that text. Results are deduplicated and sorted alphabetically.</p>
+    <p>You can paste multiple chunks of text one at a time — each extraction appends to the output list without removing previous results. Click <strong>Clear Output</strong> to start fresh.</p>
+    <p>Use the <strong>Excluded domain names</strong> box to filter out entire domains (e.g. <code>nasa.gov</code>). Use the <strong>Excluded email addresses</strong> box to filter out specific addresses (e.g. your own email). Enter one entry per line in each box, with no @ symbol needed for domains.</p>
+    <p>Once you have the list you want, click <strong>Export CSV</strong> to download the results as a CSV file with one address per line.</p>
+  </div>
+
+  <div id="input-row">
+    <div>
+      <label for="input">Input text</label>
+      <textarea id="input" placeholder="Paste text here..."></textarea>
+    </div>
+    <div id="exclusions-col">
+      <div style="display:flex;flex-direction:column">
+        <label for="exclude-domains">Excluded domain names</label>
+        <textarea id="exclude-domains" placeholder="nasa.gov&#10;example.com"></textarea>
+      </div>
+      <div style="display:flex;flex-direction:column">
+        <label for="exclude-emails">Excluded email addresses</label>
+        <textarea id="exclude-emails" placeholder="me@example.com"></textarea>
+      </div>
+    </div>
+  </div>
+  <br>
+  <button id="extract-btn">Extract</button>
+  <button id="export-btn" disabled>Export CSV</button>
+  <button id="clear-btn">Clear Output</button>
+  <ul id="email-list"></ul>
+
+  <script>
+    // Matches standard email addresses. Allows dots, plus signs, underscores,
+    // hyphens in the local part and dots/hyphens in the domain.
+    const EMAIL_RE = /[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}/g;
+
+    // Holds the current deduplicated, sorted list of extracted email addresses.
+    let accumulated = [];
+
+    /**
+     * Renders the accumulated email list to the DOM and syncs button state.
+     * Clears the list element and rebuilds it from the accumulated array.
+     * Also disables the Export CSV button when the list is empty.
+     */
+    function renderList() {
+      const list = document.getElementById('email-list');
+      list.innerHTML = '';
+      accumulated.forEach(function (email) {
+        const li = document.createElement('li');
+        li.textContent = email;
+        list.appendChild(li);
+      });
+      // Keep Export disabled until there is something worth exporting.
+      document.getElementById('export-btn').disabled = accumulated.length === 0;
+    }
+
+    /**
+     * Reads the exclusion lists from the DOM and returns them as parsed arrays.
+     * Each textarea is split on newlines, trimmed, lowercased, and empty
+     * entries are dropped so blank lines don't accidentally match everything.
+     *
+     * @returns {{ domains: string[], emails: string[] }}
+     */
+    function readExclusions() {
+      const domains = document.getElementById('exclude-domains').value
+        .split('\n')
+        .map(d => d.trim().toLowerCase())
+        .filter(d => d.length > 0);
+
+      const emails = document.getElementById('exclude-emails').value
+        .split('\n')
+        .map(e => e.trim().toLowerCase())
+        .filter(e => e.length > 0);
+
+      return { domains, emails };
+    }
+
+    /**
+     * Handles the Extract button click.
+     * Scans the input textarea for email addresses, filters out any that match
+     * the exclusion lists, merges survivors into the accumulated list,
+     * deduplicates, sorts, and re-renders.
+     */
+    document.getElementById('extract-btn').addEventListener('click', function () {
+      const text = document.getElementById('input').value;
+
+      // Match all email-shaped strings; fall back to empty array if none found.
+      const matches = text.match(EMAIL_RE) || [];
+
+      const { domains: excludedDomains, emails: excludedEmails } = readExclusions();
+
+      // Normalize to lowercase, then drop anything whose domain or full address
+      // appears in the exclusion lists.
+      const incoming = matches.map(e => e.toLowerCase()).filter(email => {
+        const domain = email.split('@')[1];
+        return !excludedDomains.includes(domain) && !excludedEmails.includes(email);
+      });
+
+      // Seed a Set with what we already have so existing entries aren't lost,
+      // then add the new addresses. Spread back to an array and sort.
+      const existingSet = new Set(accumulated);
+      incoming.forEach(email => existingSet.add(email));
+      accumulated = [...existingSet].sort();
+
+      renderList();
+    });
+
+    /**
+     * Handles the Clear Output button click.
+     * Resets the accumulated list to empty and re-renders.
+     */
+    document.getElementById('clear-btn').addEventListener('click', function () {
+      accumulated = [];
+      renderList();
+    });
+
+    /**
+     * Handles the Export CSV button click.
+     * Joins the accumulated list with newlines, packages it into a Blob, and
+     * triggers a file download named emails.csv.
+     */
+    document.getElementById('export-btn').addEventListener('click', function () {
+      const csv = accumulated.join('\n');
+
+      // Create an in-memory object URL for the CSV content so the browser can
+      // treat it as a downloadable file without any server involvement.
+      const blob = new Blob([csv], { type: 'text/csv' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'emails.csv';
+      a.click();
+
+      // Release the object URL immediately after the click is dispatched;
+      // the browser will finish the download before it's actually freed.
+      URL.revokeObjectURL(url);
+    });
+  </script>
+</body>
+</html>
