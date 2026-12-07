@@ -23,7 +23,7 @@ Claude-sandbox/
 ├── README.md         # This file
 ├── CLAUDE.md         # Instructions and context for Claude Code
 ├── apps/             # Single page applications (each a standalone .html file)
-└── printable-backup/ # paper-encode: Python CLI that turns a file into printable text pages
+└── printable-backup/ # paper-encode / paper-decode: back up a file on paper and restore it from OCR
 ```
 
 ## Getting Started

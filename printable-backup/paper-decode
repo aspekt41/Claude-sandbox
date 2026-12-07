@@ -1,0 +1,511 @@
+#!/usr/bin/env python3
+"""paper-decode: rebuild a file from the OCR text of a paper-encode printout.
+
+Usage:  paper-decode TEXT -o OUTPUT        (TEXT may be - for standard input)
+
+TEXT is whatever OCR produced: every page's lines in order, as plain text.
+It may have lost its form feeds, gained or lost spaces and blank lines,
+picked up stray marks, or mixed up look-alike characters.
+
+For each record the decoder:
+  1. strips all whitespace, so "NN PAYLOAD CRC" survives spacing errors;
+  2. checks the CRC-24/OpenPGP of the decoded bytes against the printed CRC;
+  3. if they disagree, tries swapping up to MAX_FIXES look-alike characters
+     (O/0, l/1/I, S/5, B/8, ...) and accepts the one version that matches;
+  4. rebuilds one missing or unfixable data line per page from line 56;
+  5. checks every complete page against its line 56 parity.
+
+If any page cannot be fully recovered, nothing is written and every
+problem line is listed. Python 3 standard library only.
+"""
+
+import argparse
+import collections
+import errno
+import itertools
+import json
+import os
+import re
+import sys
+import tempfile
+import unicodedata
+
+CHUNK_BYTES = 60
+DATA_SLOTS = 55
+PAGE_BYTES = CHUNK_BYTES * DATA_SLOTS
+PARITY_SLOT = 56
+MAX_FIXES = 2                  # look-alike swaps tried per record
+
+B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+B64_VALUE = {c: i for i, c in enumerate(B64)}
+HEX = "0123456789ABCDEF"
+
+# Groups of characters that OCR tends to confuse with one another.
+LOOKALIKES = ["0OoQD", "1lI|i!", "5Ss", "8B", "2Zz", "6Gb", "9gq", "+t",
+              "Cc", "Kk", "Pp", "Uu", "Vv", "Ww", "Xx", "Yy"]
+
+# Specks OCR may read as punctuation; dropped if a payload is too long.
+SPECKS = ".,'`\"_~"
+
+
+class DecodeError(Exception):
+    """A failure to report on standard error, with a nonzero exit."""
+
+
+class RecordError(Exception):
+    """One record could not be read."""
+
+
+# --- Character tables -------------------------------------------------------
+
+def _lookalikes_in(alphabet):
+    """Map each character to the look-alikes of it found in alphabet."""
+    table = collections.defaultdict(set)
+    for group in LOOKALIKES:
+        for c in group:
+            table[c].update(x for x in group if x != c and x in alphabet)
+    return table
+
+
+B64_ALTS = _lookalikes_in(B64)
+DIGIT_OF = {c: d for group in LOOKALIKES for c in group
+            for d in group if d.isdigit()}
+
+
+def read_number(text):
+    """Read a decimal number, mapping look-alikes to digits; None if unreadable."""
+    digits = "".join(DIGIT_OF.get(c, c) for c in text)
+    return int(digits) if re.fullmatch(r"[0-9]+", digits) else None
+
+
+def crc_choices(text):
+    """For each printed CRC character, the hex digits it could stand for."""
+    if len(text) != 6:
+        return None
+    choices = []
+    for c in text:
+        options = {c.upper()} | {x.upper() for x in B64_ALTS[c]} | set(DIGIT_OF.get(c, ""))
+        options &= set(HEX)
+        if not options:
+            return None
+        choices.append(options)
+    return choices
+
+
+def crc_fits(crc, choices):
+    return all(h in options for h, options in zip("%06X" % crc, choices))
+
+
+# --- CRC-24/OPENPGP (RFC 4880 section 6.1) ----------------------------------
+
+CRC24_INIT = 0xB704CE
+CRC24_POLY = 0x1864CFB
+
+
+def _make_crc24_table():
+    table = []
+    for byte in range(256):
+        crc = byte << 16
+        for _ in range(8):
+            crc <<= 1
+            if crc & 0x1000000:
+                crc ^= CRC24_POLY
+        table.append(crc & 0xFFFFFF)
+    return table
+
+
+_CRC24_TABLE = _make_crc24_table()
+
+
+def crc24(data, init=CRC24_INIT):
+    crc = init
+    for byte in data:
+        crc = ((crc << 8) & 0xFFFFFF) ^ _CRC24_TABLE[((crc >> 16) ^ byte) & 0xFF]
+    return crc
+
+
+# --- One record ---------------------------------------------------------------
+
+def decode_record(payload, crc_text, length):
+    """Decode a record known to hold length bytes, fixing OCR look-alikes.
+
+    Returns (data, changes); changes lists (position, read, used) for each
+    character that was corrected. Raises RecordError if no unique reading
+    matches the printed CRC.
+    """
+    chars = 4 * ((length + 2) // 3)
+    if len(payload) > chars:
+        payload = "".join(c for c in payload if c not in SPECKS)
+    if len(payload) != chars:
+        raise RecordError("payload has %d characters, expected %d"
+                          % (len(payload), chars))
+    choices = crc_choices(crc_text)
+    if choices is None:
+        raise RecordError("checksum %r is unreadable" % crc_text)
+
+    pad = (3 - length % 3) % 3
+    body = payload[:chars - pad]
+    last = len(body) - 1
+    spare_bits = 6 * len(body) - 8 * length     # must be zero in canonical Base64
+
+    def allowed(i, c):
+        if c not in B64_VALUE:
+            return False
+        return i != last or B64_VALUE[c] & ((1 << spare_bits) - 1) == 0
+
+    def to_bytes(text):
+        n = 0
+        for c in text:
+            n = (n << 6) | B64_VALUE[c]
+        return (n >> spare_bits).to_bytes(length, "big")
+
+    # Start from the reading itself, replacing characters that cannot be valid.
+    base, flips = [], []
+    for i, c in enumerate(body):
+        options = [x for x in [c] + sorted(B64_ALTS[c]) if allowed(i, x)]
+        if not options:
+            raise RecordError("character %d (%r) is unreadable" % (i + 1, c))
+        base.append(options[0])
+        flips.extend((i, alt) for alt in options[1:])
+
+    # CRC is linear: swapping one character changes the CRC by a fixed amount.
+    base_crc = crc24(to_bytes(base))
+    deltas = []
+    for i, alt in flips:
+        diff = (B64_VALUE[base[i]] ^ B64_VALUE[alt]) << (6 * (last - i))
+        deltas.append(crc24((diff >> spare_bits).to_bytes(length, "big"), init=0))
+
+    for count in range(MAX_FIXES + 1):
+        matches = []
+        for combo in itertools.combinations(range(len(flips)), count):
+            if len({flips[k][0] for k in combo}) < count:
+                continue                         # two swaps in one column
+            crc = base_crc
+            for k in combo:
+                crc ^= deltas[k]
+            if crc_fits(crc, choices):
+                matches.append(combo)
+        if len(matches) > 1:
+            raise RecordError("%d different corrections match the checksum"
+                              % len(matches))
+        if matches:
+            fixed = list(base)
+            for k in matches[0]:
+                i, alt = flips[k]
+                fixed[i] = alt
+            changes = [(i + 1, r, u) for i, (r, u) in enumerate(zip(payload, fixed))
+                       if r != u]
+            changes += [(chars - pad + j + 1, r, "=")
+                        for j, r in enumerate(payload[chars - pad:]) if r != "="]
+            return to_bytes(fixed), changes
+    raise RecordError("checksum does not match, even with %d look-alike fixes"
+                      % MAX_FIXES)
+
+
+def matches_printed_crc(data, readings):
+    """Does data agree with the CRC printed on any reading of its line?"""
+    for _, crc_text, _ in readings:
+        choices = crc_choices(crc_text)
+        if choices and crc_fits(crc24(data), choices):
+            return True
+    return False
+
+
+# --- Parsing the OCR text -------------------------------------------------------
+
+NUM = r"[0-9OoQDIl|i!ZzSsGbBgq]+"
+HEADER_RE = re.compile(
+    rf"page\s*({NUM})\s*of\s*({NUM})\W*"
+    rf"(?:bytes\s*{NUM}\s*\W\s*{NUM}\s*of\s*({NUM})|(empty)\s*file)", re.I)
+
+
+class Scan:
+    """Everything read from the OCR text, before any checking."""
+
+    def __init__(self):
+        self.names = []
+        self.headers = []        # (page, pages, size) from each readable line 2
+        self.readings = collections.defaultdict(lambda: collections.defaultdict(list))
+        self.skipped = []        # text line numbers that were not understood
+
+
+def parse_text(text):
+    scan = Scan()
+    page, last_slot, last_line = 0, None, None
+    for line_no, raw in enumerate(re.split(r"\r\n|[\n\r\f\v]", text), 1):
+        line = unicodedata.normalize("NFKC", raw).strip()
+        lower = line.lower()
+        if not line:
+            continue
+        if lower.startswith("file"):
+            m = re.match(r'file\s*(".*")$', line, re.I)
+            try:
+                scan.names.append(json.loads(m[1]))
+            except (TypeError, ValueError):
+                scan.skipped.append(line_no)
+            continue
+        if lower.startswith("page"):
+            m = HEADER_RE.match(line)
+            if m:                                # line 2, not the footer
+                number, pages = read_number(m[1]), read_number(m[2])
+                size = 0 if m[4] else read_number(m[3])
+                page = number if number else page + 1
+                last_slot = None
+                if None not in (number, pages, size):
+                    scan.headers.append((number, pages, size))
+            continue
+        if lower.startswith("line#") or "crc-24" in lower:
+            continue                             # line 3, the decoding key
+
+        compact = re.sub(r"\s+", "", line).strip(SPECKS)
+        slot = read_number(compact[:2])
+        if len(compact) < 12 or slot is None or not 1 <= slot <= PARITY_SLOT:
+            scan.skipped.append(line_no)
+            continue
+        if compact == last_line:
+            continue                             # the same line read twice
+        if page == 0 or (last_slot is not None and slot <= last_slot):
+            page += 1                            # this page's line 2 was lost
+        scan.readings[page][slot].append((compact[2:-6], compact[-6:], line_no))
+        last_slot, last_line = slot, compact
+    return scan
+
+
+# --- Restoring ---------------------------------------------------------------
+
+class Restored:
+    def __init__(self, name, data, pages, notes):
+        self.name, self.data, self.pages, self.notes = name, data, pages, notes
+
+
+def xor_chunks(chunks):
+    acc = 0
+    for chunk in chunks:
+        acc ^= int.from_bytes(chunk.ljust(CHUNK_BYTES, b"\x00"), "big")
+    return acc.to_bytes(CHUNK_BYTES, "big")
+
+
+def read_slot(readings, length):
+    """Return (data, changes, None) or (None, None, reason) for one line."""
+    found, reasons = {}, []
+    for payload, crc_text, _ in readings:
+        try:
+            data, changes = decode_record(payload, crc_text, length)
+        except RecordError as e:
+            reasons.append(str(e))
+            continue
+        found.setdefault(data, changes)
+    if len(found) == 1:
+        data, changes = found.popitem()
+        return data, changes, None
+    if len(found) > 1:
+        return None, None, "readings of this line disagree"
+    return None, None, reasons[0] if reasons else "line is missing"
+
+
+def restore_page(page, held, readings, notes, problems):
+    """Return the page's bytes, or None after adding to problems."""
+    used = (held + CHUNK_BYTES - 1) // CHUNK_BYTES
+    lengths = {slot: min(CHUNK_BYTES, held - (slot - 1) * CHUNK_BYTES)
+               for slot in range(1, used + 1)}
+    lengths[PARITY_SLOT] = CHUNK_BYTES
+
+    def where(slot):
+        return "page %d line %02d" % (page, slot)
+
+    for slot in sorted(set(readings) - set(lengths)):
+        notes.append("%s: ignored, this page has no such line" % where(slot))
+
+    data, changed, bad = {}, {}, {}
+    for slot, length in lengths.items():
+        chunk, changes, reason = read_slot(readings.get(slot, []), length)
+        if chunk is None:
+            bad[slot] = reason
+        else:
+            data[slot], changed[slot] = chunk, changes
+
+    bad_data = sorted(s for s in bad if s != PARITY_SLOT)
+    if len(bad_data) > 1 or (bad_data and PARITY_SLOT in bad):
+        for slot in sorted(bad):
+            problems.append("%s: %s" % (where(slot), bad[slot]))
+        problems.append("page %d: %d unreadable lines; parity can rebuild only one"
+                        % (page, len(bad)))
+        return None
+
+    def rebuild(slot):
+        """Rebuild one line from all the others (line 56 included)."""
+        others = [chunk for s, chunk in data.items() if s != slot]
+        full = xor_chunks(others)
+        length = lengths[slot]
+        if any(full[length:]):
+            return None                      # would need nonzero padding
+        return full[:length]
+
+    if bad_data:
+        slot = bad_data[0]
+        chunk = rebuild(slot)
+        printed = readings.get(slot, [])
+        if chunk is None or (printed and not matches_printed_crc(chunk, printed)
+                             and any(crc_choices(c) for _, c, _ in printed)):
+            problems.append("%s: %s, and rebuilding it from line 56 does not "
+                            "match its checksum" % (where(slot), bad[slot]))
+            return None
+        data[slot] = chunk
+        notes.append("%s: rebuilt from line 56 (%s)" % (where(slot), bad[slot]))
+    elif PARITY_SLOT in bad:
+        notes.append("%s: %s; page not cross-checked against parity"
+                     % (where(PARITY_SLOT), bad[PARITY_SLOT]))
+    elif xor_chunks(data[s] for s in data if s != PARITY_SLOT) != data[PARITY_SLOT]:
+        # Every line passed its checksum but parity disagrees: one of the
+        # corrected lines must be wrong. Find the one whose rebuild fits.
+        fits = []
+        for slot in (s for s in data if changed[s]):
+            chunk = rebuild(slot)
+            if chunk is not None and matches_printed_crc(chunk, readings[slot]):
+                fits.append((slot, chunk))
+        if len(fits) != 1:
+            problems.append("page %d: every line passes its checksum but line 56 "
+                            "parity does not match; check the corrected lines" % page)
+            return None
+        slot, chunk = fits[0]
+        data[slot], changed[slot] = chunk, []
+        notes.append("%s: look-alike correction was wrong; rebuilt from line 56"
+                     % where(slot))
+
+    for slot in sorted(changed):
+        if changed[slot]:
+            fixes = ", ".join("%r->%r at %d" % (r, u, i) for i, r, u in changed[slot])
+            notes.append("%s: corrected %s" % (where(slot), fixes))
+    return b"".join(data[s] for s in range(1, used + 1))
+
+
+def restore(text):
+    """Rebuild the original bytes from OCR text. Raises DecodeError."""
+    scan = parse_text(text)
+    if not scan.headers:
+        raise DecodeError("no readable 'Page p of n | Bytes ...' line, "
+                          "so the file size is unknown")
+    (pages, size), votes = collections.Counter(
+        (total, size) for _, total, size in scan.headers).most_common(1)[0]
+    notes = []
+    if votes != len(scan.headers):
+        notes.append("page headers disagree; using the most common: "
+                     "%d pages, %d bytes" % (pages, size))
+    if pages != max(1, (size + PAGE_BYTES - 1) // PAGE_BYTES):
+        raise DecodeError("headers say %d pages but %d bytes" % (pages, size))
+    if scan.skipped:
+        notes.append("ignored %d unrecognized text lines (%s)" % (
+            len(scan.skipped), ", ".join(map(str, scan.skipped[:10]))
+            + (", ..." if len(scan.skipped) > 10 else "")))
+
+    problems, parts = [], []
+    for page in range(1, pages + 1):
+        held = min(PAGE_BYTES, size - (page - 1) * PAGE_BYTES)
+        if page not in scan.readings and held > 0:
+            problems.append("page %d: missing" % page)
+            continue
+        part = restore_page(page, held, scan.readings.get(page, {}), notes, problems)
+        if part is not None:
+            parts.append(part)
+    for page in sorted(p for p in scan.readings if not 1 <= p <= pages):
+        notes.append("page %d: ignored, the file has only %d pages" % (page, pages))
+    if problems:
+        raise DecodeError("cannot restore the file:\n  " + "\n  ".join(problems))
+
+    names = collections.Counter(scan.names).most_common(1)
+    return Restored(names[0][0] if names else None, b"".join(parts), pages, notes)
+
+
+# --- Output ------------------------------------------------------------------
+
+NO_HARD_LINK_ERRNOS = {
+    getattr(errno, name) for name in
+    ("EPERM", "ENOTSUP", "EOPNOTSUPP", "EXDEV", "EMLINK", "ENOSYS")
+    if hasattr(errno, name)
+}
+
+
+def write_new_file(output_path, data, input_path=None):
+    """Create output_path holding data, never replacing an existing file."""
+    if os.path.lexists(output_path):
+        if input_path and os.path.exists(output_path) \
+                and os.path.samefile(output_path, input_path):
+            raise DecodeError("output is the same file as the input: %s" % output_path)
+        raise DecodeError("output already exists: %s" % output_path)
+    out_dir = os.path.dirname(os.path.abspath(output_path))
+    try:
+        fd, temp_path = tempfile.mkstemp(
+            prefix="." + os.path.basename(output_path) + ".",
+            suffix=".partial", dir=out_dir)
+    except OSError as e:
+        raise DecodeError("cannot create output in %s: %s" % (out_dir, e.strerror))
+    try:
+        with os.fdopen(fd, "wb") as dst:
+            dst.write(data)
+            dst.flush()
+            os.fsync(dst.fileno())
+        try:
+            os.link(temp_path, output_path)
+        except FileExistsError:
+            raise DecodeError("output already exists: %s" % output_path)
+        except OSError as e:
+            if e.errno not in NO_HARD_LINK_ERRNOS:
+                raise
+            if os.path.lexists(output_path):
+                raise DecodeError("output already exists: %s" % output_path)
+            os.rename(temp_path, output_path)
+            return
+        os.unlink(temp_path)
+    except BaseException:
+        try:
+            os.unlink(temp_path)
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="paper-decode",
+        description="Rebuild a file from the OCR text of a paper-encode printout.")
+    parser.add_argument("input", metavar="TEXT",
+                        help="OCR text of the printed pages, or - for standard input")
+    parser.add_argument("-o", "--output", metavar="OUTPUT", required=True,
+                        help="file to create (must not already exist)")
+    args = parser.parse_args(argv)
+
+    def say(message):
+        print("paper-decode: " + message, file=sys.stderr)
+
+    try:
+        if args.input == "-":
+            raw, input_path = sys.stdin.buffer.read(), None
+        else:
+            if os.path.isdir(args.input):
+                raise DecodeError("input is a directory: %s" % args.input)
+            try:
+                with open(args.input, "rb") as f:
+                    raw = f.read()
+            except OSError as e:
+                raise DecodeError("cannot open input %s: %s" % (args.input, e.strerror))
+            input_path = args.input
+        result = restore(raw.decode("utf-8", errors="replace"))
+        for note in result.notes:
+            say("note: " + note)
+        write_new_file(args.output, result.data, input_path)
+    except DecodeError as e:
+        say("error: %s" % e)
+        return 1
+    except OSError as e:
+        say("error: %s%s" % (e.strerror or e, ": %s" % e.filename if e.filename else ""))
+        return 1
+
+    name = json.dumps(result.name) if result.name is not None else "(name unreadable)"
+    say("restored %s: %d bytes from %d page%s to %s" % (
+        name, len(result.data), result.pages, "" if result.pages == 1 else "s",
+        args.output))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

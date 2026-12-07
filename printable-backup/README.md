@@ -8,6 +8,10 @@ Each line shows a line number, a Base64 encoding of 60 bytes of the file, and a
 CRC-24 checksum of those bytes. The last record on each page is an XOR parity
 line, which can rebuild any one missing or unreadable data line on that page.
 
+`paper-decode` reverses the process. It takes the OCR text of the printed
+pages and writes back the original file. It checks every line, corrects common
+OCR mix-ups, and uses the parity lines to fill gaps.
+
 Python 3 standard library only. There are no dependencies and nothing to install.
 
 ## Usage
@@ -76,14 +80,59 @@ file starts a new page.
 - The output is UTF-8 with no BOM. Every line ends in LF. A single form feed
   separates pages, and there is none after the last page.
 
+## Restoring with paper-decode
+
+Scan the printed pages, run them through any OCR tool, and save all of the
+recognized text in one plain-text file, with the pages in order. Then run:
+
+```sh
+./paper-decode scan.txt -o archive.tar.gpg     # or: ... | ./paper-decode - -o FILE
+```
+
+```console
+$ ./paper-decode scan.txt -o archive.tar.gpg
+paper-decode: note: page 1 line 07: corrected 'O'->'0' at 11
+paper-decode: note: page 1 line 17: rebuilt from line 56 (line is missing)
+paper-decode: restored "archive.tar.gpg": 5000 bytes from 2 pages to archive.tar.gpg
+```
+
+What the decoder tolerates:
+
+- **Layout noise.** Missing form feeds, extra blank lines, CRLF line endings,
+  added or dropped spaces (even inside the Base64), specks read as `.` or `,`,
+  full-width characters, duplicated lines, and stray text such as page edges.
+  A lost "Page p of n" line is worked out from the line numbers.
+- **Look-alike characters.** These are `0/O/o/D/Q`, `1/l/I/|`, `5/S`, `8/B`,
+  `2/Z`, `6/G/b`, `9/g/q`, `+/t`, and upper/lower case for `C K P U V W X Y`.
+  This applies in the Base64, the line numbers, the checksums and the page
+  headers. If a line fails its checksum, the decoder tries every combination
+  of up to two swaps (`MAX_FIXES`). It accepts a fix only if exactly one
+  version matches the checksum.
+- **Lost or hopeless lines.** One unreadable data line per page is rebuilt
+  from line 56 and then checked against the line's own printed checksum, if
+  that was readable.
+- **Cross-check.** On every complete page, line 56 must equal the XOR of the
+  data lines. A look-alike fix that happened to pass the checksum but was wrong
+  is caught here and the line is rebuilt from parity instead.
+
+If any page cannot be fully recovered, the decoder writes nothing, exits with
+status 1, and lists every problem line, for example
+`page 1 line 05: line is missing`. Retype or rescan those lines and run it
+again.
+
+The file name on line 1 is only shown on screen. The decoder writes only to the
+path given with `-o`, so a damaged or hostile scan can't choose where the file
+goes. Output is published in the same way as for `paper-encode`: it never
+overwrites an existing file, and nothing is left behind if the run fails.
+
 ### Recovering one damaged line (by hand)
 
 To rebuild one missing or CRC-failing data line, Base64-decode the page's parity
 record and XOR it with every other data chunk on that page, zero-padding short
 chunks to 60 bytes. If the damaged chunk is the file's last, shorter chunk, keep
 only its real length. That length is the page's byte count on line 2 minus
-`(line-1)*60`, capped at 60. A restore command is out of scope for version 1.
-The tests carry out this procedure.
+`(line-1)*60`, capped at 60. The tests and `paper-decode` carry out this
+procedure.
 
 ## Tests
 
@@ -105,7 +154,20 @@ The tests cover the following:
 - Failures: missing, unreadable or directory input, an existing or aliased
   output, a failed write and a failed publish.
 
-The unreadable-input test is skipped when running as root.
+Decoder tests (`tests/test_paper_decode.py`) cover the following:
+
+- Round trips at every length above.
+- Simulated OCR damage: spacing, specks, blank lines, full-width characters,
+  duplicates, misread headers, and missing page headers.
+- One and two look-alike swaps, including in line numbers, checksums, the
+  parity line and a short final line.
+- Every line on a page rebuilt from parity in turn.
+- A wrong correction caught by the parity cross-check.
+- Failures: two bad lines on one page, a bad line plus bad parity, a missing
+  page, no header, an existing output, and a failed write.
+
+The unreadable-input test is skipped when running as root. The OCR damage in
+the decoder tests is simulated; no real OCR engine is used.
 
 ## Differences from the original spec
 
@@ -117,7 +179,11 @@ key, and the `Paper/1` format tag has been dropped. The footer matches line 2's
 `Page p of n` wording. Lines 2 and 3 fit within 90 columns, though line 2 can
 run longer for files of several hundred megabytes.
 
-## Out of scope (v1)
+The spec put a restore command out of scope. `paper-decode` was added
+afterwards and does not change the encoder or its output.
 
-OCR, a restore command, PDF generation, printer drivers, compression,
-encryption and any key-specific parsing.
+## Out of scope
+
+OCR itself (use any OCR tool and give its text to `paper-decode`), PDF
+generation, printer drivers, compression, encryption and any key-specific
+parsing.
