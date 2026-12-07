@@ -22,8 +22,8 @@ Example:
 $ ./paper-encode ./keys/archive.tar.gpg -o archive.paper.txt
 $ head -5 archive.paper.txt
 File "archive.tar.gpg"
-Page 1 of 2 | Offset 0 | 3300 of 5000 bytes
-Paper/1 | NN BASE64 CRC | CRC-24/OpenPGP of decoded bytes | 56 = XOR of 01-55, zero-padded
+Page 1 of 2 | Bytes 1-3300 of 5000 | Lines 01-55 hold 3300 bytes
+LINE# BASE64 CRC | CRC-24/OpenPGP of decoded bytes | Line 56 = XOR 01-55
 01 BsgHF0/JdeGFmwHZeUuGtxnXmHV0Kb1YYrh01Srk+idCFGzNmP+iuebdJQShZTMoXejHkfxJSmhkvXff 19A3A7
 02 QCsOApZy1Fq/2hJeIwbWv5aEfuePhlOT8TV8ow5eATCD2LT/0VhKDSc5DdxTt+5k+NkmDoIp+vz6J/+n A0C5A8
 ```
@@ -53,13 +53,13 @@ file starts a new page.
 - Memory use stays bounded: the input is read one page (3,300 bytes) at a time.
 - Running it again on an unchanged input produces byte-identical output.
 
-## Page format (Paper/1)
+## Page format
 
 | Line  | Content |
 |-------|---------|
 | 1     | `File ` followed by the input basename as a JSON string (`json.dumps(name, ensure_ascii=True)`). This line may exceed 90 columns for a long name. |
-| 2     | `Page p of n \| Offset O \| K of B bytes`: where this page fits. It holds K bytes starting at 0-based offset O of a B-byte file. |
-| 3     | `Paper/1 \| NN BASE64 CRC \| CRC-24/OpenPGP of decoded bytes \| 56 = XOR of 01-55, zero-padded`: a one-line decoding key printed on every page |
+| 2     | Where this page fits, with 1-based byte numbers, for example `Page 2 of 2 \| Bytes 3301-5000 of 5000 \| Lines 01-29 hold 1700 bytes`. An empty file reads `Page 1 of 1 \| Empty file: 0 bytes, no data lines`. |
+| 3     | A one-line decoding key, the same on every page: `LINE# BASE64 CRC \| CRC-24/OpenPGP of decoded bytes \| Line 56 = XOR 01-55` |
 | 4–58  | Data records `01`–`55`: `NN BASE64 CRC`. Unused slots are empty lines. |
 | 59    | Parity record `56`: the XOR of the page's chunks, each zero-padded to 60 bytes |
 | 60    | `Page p of n` |
@@ -82,8 +82,8 @@ To rebuild one missing or CRC-failing data line, Base64-decode the page's parity
 record and XOR it with every other data chunk on that page, zero-padding short
 chunks to 60 bytes. If the damaged chunk is the file's last, shorter chunk, keep
 only its real length. That length is the page's byte count on line 2 minus
-`(slot-1)*60`, capped at 60. A restore command is out of scope
-for version 1. The tests carry out this procedure.
+`(line-1)*60`, capped at 60. A restore command is out of scope for version 1.
+The tests carry out this procedure.
 
 ## Tests
 
@@ -111,10 +111,11 @@ The unreadable-input test is skipped when running as root.
 
 The records, checksums, parity and page geometry follow the spec exactly. The
 wording of lines 2, 3 and 60 was changed on purpose. The spec gave
-`Page p/n | Bytes B`, a terse legend, and `Page p/n`. Line 2 now shows where
-the page sits in the file. Line 3 now explains how to decode the records.
-The footer matches line 2's `Page p of n` wording. All three still fit
-within 90 columns.
+`Page p/n | Bytes B`, a `Paper/1 | ...` legend, and `Page p/n`. Line 2 now
+shows which bytes of the file the page holds. Line 3 is now only a decoding
+key, and the `Paper/1` format tag has been dropped. The footer matches line 2's
+`Page p of n` wording. Lines 2 and 3 fit within 90 columns, though line 2 can
+run longer for files of several hundred megabytes.
 
 ## Out of scope (v1)
 

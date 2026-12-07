@@ -7,10 +7,10 @@ Each page is 60 lines of at most 90 columns (US Letter, 10 pt Courier,
 12 pt leading, half-inch margins):
 
     line 1      File "<basename as JSON>"
-    line 2      Page p of n | Offset O | K of B bytes
-                (this page holds K bytes starting at 0-based offset O of B)
-    line 3      Paper/1 | NN BASE64 CRC | CRC-24/OpenPGP of decoded bytes | ...
-                (a one-line decoding key; see LEGEND)
+    line 2      where the page fits, e.g.
+                Page 2 of 2 | Bytes 3301-5000 of 5000 | Lines 01-29 hold 1700 bytes
+    line 3      a one-line decoding key:
+                LINE# BASE64 CRC | CRC-24/OpenPGP of decoded bytes | Line 56 = XOR 01-55
     lines 4-58  data records 01..55:  NN BASE64 CRC   (blank line if unused)
     line 59     parity record 56: XOR of the page's chunks, zero-padded to 60 bytes
     line 60     Page p of n
@@ -33,8 +33,7 @@ DATA_SLOTS = 55                            # data records per page
 PAGE_BYTES = CHUNK_BYTES * DATA_SLOTS      # 3,300 raw bytes per page
 PARITY_SLOT = 56
 # Line 3: enough for a reader to turn the records back into the file.
-LEGEND = ("Paper/1 | NN BASE64 CRC | CRC-24/OpenPGP of decoded bytes"
-          " | 56 = XOR of 01-55, zero-padded")
+LEGEND = "LINE# BASE64 CRC | CRC-24/OpenPGP of decoded bytes | Line 56 = XOR 01-55"
 FORM_FEED = b"\x0c"
 
 
@@ -91,18 +90,32 @@ def xor_parity(chunks):
     return acc.to_bytes(CHUNK_BYTES, "big")
 
 
+def describe_page(page_no, pages, size, held):
+    """Line 2: the page's place in the file, with 1-based byte numbers."""
+    label = "Page %d of %d" % (page_no, pages)
+    if size == 0:
+        return label + " | Empty file: 0 bytes, no data lines"
+    first = (page_no - 1) * PAGE_BYTES + 1
+    last = first + held - 1
+    used = (held + CHUNK_BYTES - 1) // CHUNK_BYTES
+    if used == 1:
+        lines = "Line 01 holds"
+    else:
+        lines = "Lines 01-%02d hold" % used
+    unit = "byte" if held == 1 else "bytes"
+    return "%s | Bytes %d-%d of %d | %s %d %s" % (
+        label, first, last, size, lines, held, unit)
+
+
 def render_page(name, page_no, pages, size, data):
     """Return one page (60 LF-terminated lines) as a str.
 
     data is this page's slice of the input, at most PAGE_BYTES long.
     """
     chunks = [data[i:i + CHUNK_BYTES] for i in range(0, len(data), CHUNK_BYTES)]
-    page_label = "Page %d of %d" % (page_no, pages)
-    offset = (page_no - 1) * PAGE_BYTES
-
     lines = [
         "File " + json.dumps(name, ensure_ascii=True),
-        "%s | Offset %d | %d of %d bytes" % (page_label, offset, len(data), size),
+        describe_page(page_no, pages, size, len(data)),
         LEGEND,
     ]
     for slot in range(1, DATA_SLOTS + 1):
@@ -111,7 +124,7 @@ def render_page(name, page_no, pages, size, data):
         else:
             lines.append("")
     lines.append(format_record(PARITY_SLOT, xor_parity(chunks)))
-    lines.append(page_label)
+    lines.append("Page %d of %d" % (page_no, pages))
     return "".join(line + "\n" for line in lines)
 
 
