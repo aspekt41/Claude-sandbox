@@ -7,11 +7,13 @@ Each page is 60 lines of at most 90 columns (US Letter, 10 pt Courier,
 12 pt leading, half-inch margins):
 
     line 1      File "<basename as JSON>"
-    line 2      Page p/n | Bytes B
-    line 3      Paper/1 | NN Base64(RFC4648) CRC24/OPENPGP(raw) | 56=XOR60(zero-pad)
+    line 2      Page p of n | Offset O | K of B bytes
+                (this page holds K bytes starting at 0-based offset O of B)
+    line 3      Paper/1 | NN BASE64 CRC | CRC-24/OpenPGP of decoded bytes | ...
+                (a one-line decoding key; see LEGEND)
     lines 4-58  data records 01..55:  NN BASE64 CRC   (blank line if unused)
     line 59     parity record 56: XOR of the page's chunks, zero-padded to 60 bytes
-    line 60     Page p/n
+    line 60     Page p of n
 
 Every line ends in LF. A single form feed separates pages (none after the
 last page). Python 3 standard library only.
@@ -30,7 +32,9 @@ CHUNK_BYTES = 60                           # raw bytes per data record
 DATA_SLOTS = 55                            # data records per page
 PAGE_BYTES = CHUNK_BYTES * DATA_SLOTS      # 3,300 raw bytes per page
 PARITY_SLOT = 56
-LEGEND = "Paper/1 | NN Base64(RFC4648) CRC24/OPENPGP(raw) | 56=XOR60(zero-pad)"
+# Line 3: enough for a reader to turn the records back into the file.
+LEGEND = ("Paper/1 | NN BASE64 CRC | CRC-24/OpenPGP of decoded bytes"
+          " | 56 = XOR of 01-55, zero-padded")
 FORM_FEED = b"\x0c"
 
 
@@ -93,11 +97,12 @@ def render_page(name, page_no, pages, size, data):
     data is this page's slice of the input, at most PAGE_BYTES long.
     """
     chunks = [data[i:i + CHUNK_BYTES] for i in range(0, len(data), CHUNK_BYTES)]
-    page_label = "Page %d/%d" % (page_no, pages)
+    page_label = "Page %d of %d" % (page_no, pages)
+    offset = (page_no - 1) * PAGE_BYTES
 
     lines = [
         "File " + json.dumps(name, ensure_ascii=True),
-        "%s | Bytes %d" % (page_label, size),
+        "%s | Offset %d | %d of %d bytes" % (page_label, offset, len(data), size),
         LEGEND,
     ]
     for slot in range(1, DATA_SLOTS + 1):

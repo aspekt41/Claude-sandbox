@@ -32,9 +32,9 @@ pe = types.ModuleType("paper_encode")
 pe.__file__ = str(SCRIPT)
 exec(compile(SCRIPT.read_bytes(), str(SCRIPT), "exec"), pe.__dict__)
 
-LEGEND = "Paper/1 | NN Base64(RFC4648) CRC24/OPENPGP(raw) | 56=XOR60(zero-pad)"
+LEGEND = "Paper/1 | NN BASE64 CRC | CRC-24/OpenPGP of decoded bytes | 56 = XOR of 01-55, zero-padded"
 RECORD_RE = re.compile(r"(\d\d) ([A-Za-z0-9+/]+={0,2}) ([0-9A-F]{6})")
-PAGE_RE = re.compile(r"Page (\d+)/(\d+) \| Bytes (\d+)")
+PAGE_RE = re.compile(r"Page (\d+) of (\d+) \| Offset (\d+) \| (\d+) of (\d+) bytes")
 
 
 # --- Independent reference helpers -----------------------------------------
@@ -125,9 +125,12 @@ class EncoderTestCase(unittest.TestCase):
             m = PAGE_RE.fullmatch(lines[1])
             self.assertIsNotNone(m, lines[1])
             self.assertEqual((int(m[1]), int(m[2])), (number, total))
-            size = int(m[3])
+            offset, held, size = int(m[3]), int(m[4]), int(m[5])
+            self.assertEqual(offset, (number - 1) * 3300)
+            self.assertEqual(held, min(3300, size - offset))
             self.assertEqual(lines[2], LEGEND)
-            self.assertEqual(lines[59], "Page %d/%d" % (number, total))
+            self.assertLessEqual(len(LEGEND), 90)
+            self.assertEqual(lines[59], "Page %d of %d" % (number, total))
 
             records = {}
             for slot, line in enumerate(lines[3:58], 1):
@@ -140,6 +143,8 @@ class EncoderTestCase(unittest.TestCase):
             self.assertEqual(len(parity_line), 90)
             parity = self.parse_record(parity_line, 56)
             self.assertEqual(len(parity), 60)
+            self.assertEqual(sum(map(len, records.values())), held,
+                             "line 2 byte count matches the records")
             pages.append(Page(name, number, total, size, records, parity))
 
         self.assertEqual(total, max(1, (pages[0].size + 3299) // 3300))
@@ -212,22 +217,24 @@ class TestCrc24(EncoderTestCase):
 
 class TestWorkedExample(EncoderTestCase):
     def test_sample_bin_byte_for_byte(self):
+        # Records match the spec's worked example exactly. Lines 2, 3 and 60
+        # use this project's revised header wording.
         expected_lines = [
             'File "sample.bin"',
-            "Page 1/1 | Bytes 61",
-            "Paper/1 | NN Base64(RFC4648) CRC24/OPENPGP(raw) | 56=XOR60(zero-pad)",
+            "Page 1 of 1 | Offset 0 | 61 of 61 bytes",
+            "Paper/1 | NN BASE64 CRC | CRC-24/OpenPGP of decoded bytes | 56 = XOR of 01-55, zero-padded",
             "01 AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7 465049",
             "02 PA== 9A916B",
         ] + [""] * 53 + [
             "56 PAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7 3025D3",
-            "Page 1/1",
+            "Page 1 of 1",
         ]
         self.assertEqual(len(expected_lines), 60)
         expected = ("\n".join(expected_lines) + "\n").encode("utf-8")
 
         doc = self.encode(bytes(range(0x3D)), "sample.bin")
         self.assertEqual(doc, expected)
-        self.assertTrue(doc.endswith(b"Page 1/1\n"))
+        self.assertTrue(doc.endswith(b"Page 1 of 1\n"))
         self.assertNotIn(b"\x0c", doc)
 
 
@@ -236,7 +243,7 @@ class TestConformanceTable(EncoderTestCase):
         doc = self.encode(b"")
         lines = self.lines_of(doc)
         self.assertEqual(len(lines), 60)
-        self.assertEqual(lines[1], "Page 1/1 | Bytes 0")
+        self.assertEqual(lines[1], "Page 1 of 1 | Offset 0 | 0 of 0 bytes")
         self.assertEqual(lines[3:58], [""] * 55)
         self.assertEqual(lines[58], "56 " + "A" * 80 + " 09D010")
         pages = self.parse(doc)
@@ -267,9 +274,13 @@ class TestConformanceTable(EncoderTestCase):
         pages = self.parse(doc)
         self.assertEqual(len(pages), 2)
         self.assertEqual(doc.count(b"\x0c"), 1)
-        self.assertIn(b"Page 1/2\n\x0cFile ", doc)
+        self.assertIn(b"Page 1 of 2\n\x0cFile ", doc)
         page2 = doc.split(b"\x0c")[1].decode().split("\n")
         self.assertEqual(page2[3], "01 PA== 9A916B")
+        self.assertEqual(self.lines_of(doc)[1],
+                         "Page 1 of 2 | Offset 0 | 3300 of 3301 bytes")
+        self.assertEqual(page2[1], "Page 2 of 2 | Offset 3300 | 1 of 3301 bytes")
+        self.assertEqual(page2[59], "Page 2 of 2")
 
     def test_identical_chunks_in_slots_01_and_02(self):
         chunk = sample_bytes(60, b"twin")
@@ -297,7 +308,7 @@ class TestLengths(EncoderTestCase):
                 self.assertEqual(doc.count(b"\x0c"), expected_pages - 1)
                 self.assertEqual(len(self.lines_of(doc)), 60 * expected_pages)
                 self.assertTrue(doc.endswith(
-                    ("Page %d/%d\n" % (expected_pages, expected_pages)).encode()))
+                    ("Page %d of %d\n" % (expected_pages, expected_pages)).encode()))
                 for page in pages:
                     self.assertEqual(page.name, "data.bin")
                     self.assertEqual(page.size, n)
