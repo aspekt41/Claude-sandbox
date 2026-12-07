@@ -1,0 +1,260 @@
+#!/usr/bin/env python3
+"""paper-encode: turn one file into a paginated, printable text document.
+
+Usage:  paper-encode INPUT -o OUTPUT
+
+Each page is 60 lines of at most 90 columns (US Letter, 10 pt Courier,
+12 pt leading, half-inch margins):
+
+    line 1      File "<basename as JSON>"
+    line 2      Page p/n | Bytes B
+    line 3      Paper/1 | NN Base64(RFC4648) CRC24/OPENPGP(raw) | 56=XOR60(zero-pad)
+    lines 4-58  data records 01..55:  NN BASE64 CRC   (blank line if unused)
+    line 59     parity record 56: XOR of the page's chunks, zero-padded to 60 bytes
+    line 60     Page p/n
+
+Every line ends in LF. A single form feed separates pages (none after the
+last page). Python 3 standard library only.
+"""
+
+import argparse
+import base64
+import errno
+import json
+import os
+import stat
+import sys
+import tempfile
+
+CHUNK_BYTES = 60                           # raw bytes per data record
+DATA_SLOTS = 55                            # data records per page
+PAGE_BYTES = CHUNK_BYTES * DATA_SLOTS      # 3,300 raw bytes per page
+PARITY_SLOT = 56
+LEGEND = "Paper/1 | NN Base64(RFC4648) CRC24/OPENPGP(raw) | 56=XOR60(zero-pad)"
+FORM_FEED = b"\x0c"
+
+
+class EncodeError(Exception):
+    """A failure to report on standard error, with a nonzero exit."""
+
+
+# --- CRC-24/OPENPGP (RFC 4880 section 6.1) ---------------------------------
+
+CRC24_INIT = 0xB704CE
+CRC24_POLY = 0x1864CFB                     # 0x864CFB with the x^24 term
+
+
+def _make_crc24_table():
+    table = []
+    for byte in range(256):
+        crc = byte << 16
+        for _ in range(8):
+            crc <<= 1
+            if crc & 0x1000000:
+                crc ^= CRC24_POLY
+        table.append(crc & 0xFFFFFF)
+    return table
+
+
+_CRC24_TABLE = _make_crc24_table()
+
+
+def crc24(data):
+    """CRC-24/OPENPGP of a bytes-like object, as an int."""
+    crc = CRC24_INIT
+    for byte in data:
+        crc = ((crc << 8) & 0xFFFFFF) ^ _CRC24_TABLE[((crc >> 16) ^ byte) & 0xFF]
+    return crc
+
+
+# --- Page rendering ---------------------------------------------------------
+
+def page_count(size):
+    return max(1, (size + PAGE_BYTES - 1) // PAGE_BYTES)
+
+
+def format_record(number, chunk):
+    """One record: two-digit number, Base64 of chunk, six-hex-digit CRC."""
+    payload = base64.b64encode(chunk).decode("ascii")
+    return "%02d %s %06X" % (number, payload, crc24(chunk))
+
+
+def xor_parity(chunks):
+    """XOR all chunks together, each zero-extended to CHUNK_BYTES."""
+    acc = 0
+    for chunk in chunks:
+        acc ^= int.from_bytes(chunk.ljust(CHUNK_BYTES, b"\x00"), "big")
+    return acc.to_bytes(CHUNK_BYTES, "big")
+
+
+def render_page(name, page_no, pages, size, data):
+    """Return one page (60 LF-terminated lines) as a str.
+
+    data is this page's slice of the input, at most PAGE_BYTES long.
+    """
+    chunks = [data[i:i + CHUNK_BYTES] for i in range(0, len(data), CHUNK_BYTES)]
+    page_label = "Page %d/%d" % (page_no, pages)
+
+    lines = [
+        "File " + json.dumps(name, ensure_ascii=True),
+        "%s | Bytes %d" % (page_label, size),
+        LEGEND,
+    ]
+    for slot in range(1, DATA_SLOTS + 1):
+        if slot <= len(chunks):
+            lines.append(format_record(slot, chunks[slot - 1]))
+        else:
+            lines.append("")
+    lines.append(format_record(PARITY_SLOT, xor_parity(chunks)))
+    lines.append(page_label)
+    return "".join(line + "\n" for line in lines)
+
+
+def read_exact(src, count):
+    """Read exactly count bytes unless EOF comes first."""
+    parts = []
+    remaining = count
+    while remaining > 0:
+        part = src.read(remaining)
+        if not part:
+            break
+        parts.append(part)
+        remaining -= len(part)
+    return b"".join(parts)
+
+
+def write_document(src, dst, name, size):
+    """Stream src (expected to hold exactly size bytes) to dst as pages.
+
+    Holds at most one page of input in memory at a time.
+    """
+    pages = page_count(size)
+    for page_no in range(1, pages + 1):
+        expected = min(PAGE_BYTES, size - (page_no - 1) * PAGE_BYTES)
+        data = read_exact(src, expected)
+        if len(data) != expected:
+            raise EncodeError("input shrank while it was being read")
+        if page_no > 1:
+            dst.write(FORM_FEED)
+        dst.write(render_page(name, page_no, pages, size, data).encode("utf-8"))
+    if src.read(1):
+        raise EncodeError("input grew while it was being read")
+
+
+# --- File handling ----------------------------------------------------------
+
+def input_name(path):
+    """The basename to record on line 1; it must be valid Unicode."""
+    name = os.path.basename(path)
+    if not name:
+        raise EncodeError("cannot determine a file name from %r" % path)
+    try:
+        name.encode("utf-8")
+    except UnicodeEncodeError:
+        raise EncodeError("input file name is not valid Unicode: %s" % ascii(name))
+    return name
+
+
+def open_regular_input(path):
+    """Open path for binary reading and return (file, size)."""
+    if os.path.isdir(path):
+        raise EncodeError("input is a directory: %s" % path)
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)   # O_NONBLOCK: never hang on a FIFO
+    except OSError as e:
+        raise EncodeError("cannot open input %s: %s" % (path, e.strerror))
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode):
+        os.close(fd)
+        raise EncodeError("input is not a regular file: %s" % path)
+    return os.fdopen(fd, "rb"), info.st_size
+
+
+def check_output_free(output_path, input_path):
+    if os.path.lexists(output_path):
+        if os.path.exists(output_path) and os.path.samefile(output_path, input_path):
+            raise EncodeError("output is the same file as the input: %s" % output_path)
+        raise EncodeError("output already exists: %s" % output_path)
+
+
+NO_HARD_LINK_ERRNOS = {
+    getattr(errno, name) for name in
+    ("EPERM", "ENOTSUP", "EOPNOTSUPP", "EXDEV", "EMLINK", "ENOSYS")
+    if hasattr(errno, name)
+}
+
+
+def publish(temp_path, output_path):
+    """Give the finished temp file its final name, never replacing a file."""
+    try:
+        os.link(temp_path, output_path)        # fails if output_path exists
+    except FileExistsError:
+        raise EncodeError("output already exists: %s" % output_path)
+    except OSError as e:
+        if e.errno not in NO_HARD_LINK_ERRNOS:
+            raise
+        # Filesystem without hard links: fall back to a checked rename.
+        if os.path.lexists(output_path):
+            raise EncodeError("output already exists: %s" % output_path)
+        os.rename(temp_path, output_path)
+        return
+    os.unlink(temp_path)
+
+
+def encode_file(input_path, output_path):
+    """Encode input_path into a new file at output_path.
+
+    The output appears only once it is complete; on any failure the
+    temporary file is removed and nothing is left at output_path.
+    """
+    name = input_name(input_path)
+    src, size = open_regular_input(input_path)
+    with src:
+        check_output_free(output_path, input_path)
+        out_dir = os.path.dirname(os.path.abspath(output_path))
+        try:
+            fd, temp_path = tempfile.mkstemp(
+                prefix="." + os.path.basename(output_path) + ".",
+                suffix=".partial", dir=out_dir)
+        except OSError as e:
+            raise EncodeError("cannot create output in %s: %s" % (out_dir, e.strerror))
+        try:
+            with os.fdopen(fd, "wb") as dst:
+                write_document(src, dst, name, size)
+                dst.flush()
+                os.fsync(dst.fileno())
+            publish(temp_path, output_path)
+        except BaseException:
+            try:
+                os.unlink(temp_path)
+            except FileNotFoundError:
+                pass
+            raise
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="paper-encode",
+        description="Encode one file as a paginated, printable text document.")
+    parser.add_argument("input", metavar="INPUT", help="regular file to encode")
+    parser.add_argument("-o", "--output", metavar="OUTPUT", required=True,
+                        help="text file to create (must not already exist)")
+    args = parser.parse_args(argv)
+
+    try:
+        encode_file(args.input, args.output)
+    except EncodeError as e:
+        print("paper-encode: error: %s" % e, file=sys.stderr)
+        return 1
+    except OSError as e:
+        detail = e.strerror or str(e)
+        where = e.filename if e.filename else ""
+        print("paper-encode: error: %s%s" % (detail, ": %s" % where if where else ""),
+              file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

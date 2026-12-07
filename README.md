@@ -22,7 +22,8 @@ This constraint keeps each app portable, auditable, and simple. Open the file in
 Claude-sandbox/
 ├── README.md         # This file
 ├── CLAUDE.md         # Instructions and context for Claude Code
-└── apps/             # Single page applications (each a standalone .html file)
+├── apps/             # Single page applications (each a standalone .html file)
+└── printable-backup/ # paper-encode: Python CLI that turns a file into printable text pages
 ```
 
 ## Getting Started
