@@ -5,15 +5,18 @@ Usage:  paper-decode TEXT -o OUTPUT        (TEXT may be - for standard input)
 
 TEXT is whatever OCR produced: every page's lines in order, as plain text.
 It may have lost its form feeds, gained or lost spaces and blank lines,
-picked up stray marks, or mixed up look-alike characters.
+picked up stray characters, mixed up look-alike characters, or split the
+page into columns (line numbers, data and checksums as separate blocks).
 
 For each record the decoder:
-  1. strips all whitespace, so "NN PAYLOAD CRC" survives spacing errors;
-  2. checks the CRC-24/OpenPGP of the decoded bytes against the printed CRC;
-  3. if they disagree, tries swapping up to MAX_FIXES look-alike characters
-     (O/0, l/1/I, S/5, B/8, ...) and accepts the one version that matches;
-  4. rebuilds one missing or unfixable data line per page from line 56;
-  5. checks every complete page against its line 56 parity.
+  1. strips all whitespace, so "NN HEX CRC" survives spacing errors;
+  2. reads look-alikes as hex digits (O->0, l->1, S->5, Z->2, ...);
+  3. checks the CRC-24/OpenPGP of the decoded bytes against the printed CRC;
+  4. if they disagree, searches for the cheapest repair of at most MAX_EDITS
+     edits (a less likely reading of a character, or removing a stray one)
+     and accepts it only if exactly one repair at that cost matches;
+  5. rebuilds one missing or unfixable data line per page from line 56;
+  6. checks every complete page against its line 56 parity.
 
 If any page cannot be fully recovered, nothing is written and every
 problem line is listed. Python 3 standard library only.
@@ -22,6 +25,7 @@ problem line is listed. Python 3 standard library only.
 import argparse
 import collections
 import errno
+import functools
 import itertools
 import json
 import os
@@ -30,21 +34,33 @@ import sys
 import tempfile
 import unicodedata
 
-CHUNK_BYTES = 60
+CHUNK_BYTES = 40
 DATA_SLOTS = 55
 PAGE_BYTES = CHUNK_BYTES * DATA_SLOTS
 PARITY_SLOT = 56
-MAX_FIXES = 2                  # look-alike swaps tried per record
+MAX_EDITS = 3                  # repairs tried per record
+MAX_STRAY = 2                  # stray characters that may be removed anywhere
+MAX_NON_HEX_STRAY = 8          # ... or, beyond that, only if they are not hex digits
 
-B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-B64_VALUE = {c: i for i, c in enumerate(B64)}
 HEX = "0123456789ABCDEF"
 
-# Groups of characters that OCR tends to confuse with one another.
-LOOKALIKES = ["0OoQD", "1lI|i!", "5Ss", "8B", "2Zz", "6Gb", "9gq", "+t",
-              "Cc", "Kk", "Pp", "Uu", "Vv", "Ww", "Xx", "Yy"]
+# What OCR may have meant by each character, likeliest first. Built from
+# classic look-alikes plus the mistakes Tesseract made on test printouts.
+READS_AS = {
+    "0": "0DC6", "O": "0D6", "o": "0", "Q": "09", "D": "D0", "U": "0", "N": "0",
+    "V": "0",
+    "1": "1", "I": "19", "l": "1", "i": "1", "|": "1", "!": "1", "L": "1",
+    "5": "5", "S": "589", "s": "5",
+    "8": "8B", "B": "B8", "b": "B6",
+    "2": "2", "Z": "2", "z": "2",
+    "6": "6", "G": "6",
+    "9": "9", "g": "9", "q": "9", "Y": "9", "y": "9",
+    "7": "7", "T": "7",
+    "E": "EF6", "F": "FE", "P": "F", "£": "E",
+    "A": "A4", "C": "C0",
+}
 
-# Specks OCR may read as punctuation; dropped if a payload is too long.
+# Specks OCR may read as punctuation; dropped first if a line is too long.
 SPECKS = ".,'`\"_~"
 
 
@@ -58,18 +74,18 @@ class RecordError(Exception):
 
 # --- Character tables -------------------------------------------------------
 
-def _lookalikes_in(alphabet):
-    """Map each character to the look-alikes of it found in alphabet."""
-    table = collections.defaultdict(set)
-    for group in LOOKALIKES:
-        for c in group:
-            table[c].update(x for x in group if x != c and x in alphabet)
+def _hex_readings():
+    table = collections.defaultdict(str)
+    for c in HEX + HEX.lower():
+        table[c] = READS_AS.get(c.upper(), c.upper())
+    for c, digits in READS_AS.items():
+        table[c] = digits
     return table
 
 
-B64_ALTS = _lookalikes_in(B64)
-DIGIT_OF = {c: d for group in LOOKALIKES for c in group
-            for d in group if d.isdigit()}
+HEX_OF = _hex_readings()
+DIGIT_OF = {c: next((d for d in digits if d.isdigit()), c)
+            for c, digits in READS_AS.items()}
 
 
 def read_number(text):
@@ -78,22 +94,18 @@ def read_number(text):
     return int(digits) if re.fullmatch(r"[0-9]+", digits) else None
 
 
-def crc_choices(text):
-    """For each printed CRC character, the hex digits it could stand for."""
-    if len(text) != 6:
-        return None
-    choices = []
-    for c in text:
-        options = {c.upper()} | {x.upper() for x in B64_ALTS[c]} | set(DIGIT_OF.get(c, ""))
-        options &= set(HEX)
-        if not options:
-            return None
-        choices.append(options)
-    return choices
-
-
-def crc_fits(crc, choices):
-    return all(h in options for h, options in zip("%06X" % crc, choices))
+@functools.lru_cache(maxsize=4096)
+def crc_costs(text):
+    """Map each CRC value the printed text could stand for to its cost
+    (how many characters must be read as a less likely digit)."""
+    if len(text) != 6 or not all(HEX_OF[c] for c in text):
+        return {}
+    costs = {}
+    for picks in itertools.product(*(enumerate(HEX_OF[c]) for c in text)):
+        value = int("".join(digit for _, digit in picks), 16)
+        cost = sum(1 for rank, _ in picks if rank)
+        costs[value] = min(cost, costs.get(value, cost))
+    return costs
 
 
 # --- CRC-24/OPENPGP (RFC 4880 section 6.1) ----------------------------------
@@ -124,96 +136,145 @@ def crc24(data, init=CRC24_INIT):
     return crc
 
 
+@functools.lru_cache(maxsize=None)
+def digit_deltas(length):
+    """CRC is linear: changing hex digit i by XOR x changes the CRC of a
+    length-byte record by deltas[i][x], whatever the other digits are."""
+    chars = 2 * length
+    return [[crc24((x << (4 * (chars - 1 - i))).to_bytes(length, "big"), init=0)
+             for x in range(16)] for i in range(chars)]
+
+
 # --- One record ---------------------------------------------------------------
 
-def decode_record(payload, crc_text, length):
-    """Decode a record known to hold length bytes, fixing OCR look-alikes.
+def find_repairs(base_crc, flips, targets, budget):
+    """Yield (flip indexes, cost) for every set of repairs costing at most
+    budget that turns base_crc into a CRC the printed checksum could mean.
 
-    Returns (data, changes); changes lists (position, read, used) for each
-    character that was corrected. Raises RecordError if no unique reading
-    matches the printed CRC.
+    flips[k] is (position, digit, crc delta, cost): cost 1 for a look-alike
+    reading, 2 for any other digit (at most one of those per set). Because
+    CRC is linear, the last flip of a set can be looked up by the delta it
+    must supply, so sets of three cost about as much as pairs.
     """
-    chars = 4 * ((length + 2) // 3)
-    if len(payload) > chars:
-        payload = "".join(c for c in payload if c not in SPECKS)
-    if len(payload) != chars:
-        raise RecordError("payload has %d characters, expected %d"
-                          % (len(payload), chars))
-    choices = crc_choices(crc_text)
-    if choices is None:
-        raise RecordError("checksum %r is unreadable" % crc_text)
+    by_delta = collections.defaultdict(list)
+    for k, flip in enumerate(flips):
+        by_delta[flip[2]].append(k)
+    cheap = [k for k, flip in enumerate(flips) if flip[3] == 1]
 
-    pad = (3 - length % 3) % 3
-    body = payload[:chars - pad]
-    last = len(body) - 1
-    spare_bits = 6 * len(body) - 8 * length     # must be zero in canonical Base64
+    def ok(combo):
+        return (len({flips[k][0] for k in combo}) == len(combo)
+                and sum(1 for k in combo if flips[k][3] > 1) <= 1)
 
-    def allowed(i, c):
-        if c not in B64_VALUE:
-            return False
-        return i != last or B64_VALUE[c] & ((1 << spare_bits) - 1) == 0
+    def cost(combo):
+        return sum(flips[k][3] for k in combo)
 
-    def to_bytes(text):
-        n = 0
-        for c in text:
-            n = (n << 6) | B64_VALUE[c]
-        return (n >> spare_bits).to_bytes(length, "big")
+    for target, crc_cost in targets.items():
+        room = budget - crc_cost
+        need = base_crc ^ target
+        if room < 0:
+            continue
+        if need == 0:
+            yield (), crc_cost
+        for k in by_delta.get(need, ()):
+            if flips[k][3] <= room:
+                yield (k,), crc_cost + flips[k][3]
+        if room >= 2:
+            for a in cheap:
+                for k in by_delta.get(need ^ flips[a][2], ()):
+                    combo = (a, k)
+                    if (k > a or flips[k][3] > 1) and ok(combo) and cost(combo) <= room:
+                        yield combo, crc_cost + cost(combo)
+        if room >= 3:
+            for a, b in itertools.combinations(cheap, 2):
+                for k in by_delta.get(need ^ flips[a][2] ^ flips[b][2], ()):
+                    combo = (a, b, k)
+                    if k > b and flips[k][3] == 1 and ok(combo):
+                        yield combo, crc_cost + 3
 
-    # Start from the reading itself, replacing characters that cannot be valid.
-    base, flips = [], []
-    for i, c in enumerate(body):
-        options = [x for x in [c] + sorted(B64_ALTS[c]) if allowed(i, x)]
-        if not options:
-            raise RecordError("character %d (%r) is unreadable" % (i + 1, c))
-        base.append(options[0])
-        flips.extend((i, alt) for alt in options[1:])
 
-    # CRC is linear: swapping one character changes the CRC by a fixed amount.
-    base_crc = crc24(to_bytes(base))
-    deltas = []
-    for i, alt in flips:
-        diff = (B64_VALUE[base[i]] ^ B64_VALUE[alt]) << (6 * (last - i))
-        deltas.append(crc24((diff >> spare_bits).to_bytes(length, "big"), init=0))
+def decode_record(text, length):
+    """Decode one record's "HEX CRC" text (whitespace removed), known to hold
+    length bytes. Returns (data, changes), where changes describes each
+    repair, or raises RecordError.
+    """
+    want = 2 * length + 6
+    if len(text) > want:
+        text = "".join(c for c in text if c not in SPECKS)
+    extra = len(text) - want
+    if extra < 0:
+        raise RecordError("line is %d characters short" % -extra)
+    if extra <= MAX_STRAY:
+        removable = range(len(text))
+    else:                  # many strays: only drop what cannot be printed hex
+        removable = [i for i, c in enumerate(text) if c not in HEX]
+        if extra > MAX_NON_HEX_STRAY or len(removable) < extra:
+            raise RecordError("line has %d characters too many" % extra)
+    budget = MAX_EDITS - min(extra, MAX_STRAY)
 
-    for count in range(MAX_FIXES + 1):
-        matches = []
-        for combo in itertools.combinations(range(len(flips)), count):
-            if len({flips[k][0] for k in combo}) < count:
-                continue                         # two swaps in one column
-            crc = base_crc
+    deltas = digit_deltas(length)
+    best = {}                              # data -> (cost, changes)
+    for removed in itertools.combinations(removable, extra):
+        kept = [c for i, c in enumerate(text) if i not in removed]
+        payload, printed_crc = kept[:-6], "".join(kept[-6:])
+        targets = crc_costs(printed_crc)
+        if not targets or not all(HEX_OF[c] for c in payload):
+            continue
+        base = [HEX_OF[c][0] for c in payload]
+        flips = []
+        for i, c in enumerate(payload):
+            for alt in HEX:
+                if alt != base[i]:
+                    flips.append((i, alt, deltas[i][int(base[i], 16) ^ int(alt, 16)],
+                                  1 if alt in HEX_OF[c] else 2))
+        base_crc = crc24(bytes.fromhex("".join(base)))
+        for combo, repair_cost in find_repairs(base_crc, flips, targets, budget):
+            digits = list(base)
             for k in combo:
-                crc ^= deltas[k]
-            if crc_fits(crc, choices):
-                matches.append(combo)
-        if len(matches) > 1:
-            raise RecordError("%d different corrections match the checksum"
-                              % len(matches))
-        if matches:
-            fixed = list(base)
-            for k in matches[0]:
-                i, alt = flips[k]
-                fixed[i] = alt
-            changes = [(i + 1, r, u) for i, (r, u) in enumerate(zip(payload, fixed))
-                       if r != u]
-            changes += [(chars - pad + j + 1, r, "=")
-                        for j, r in enumerate(payload[chars - pad:]) if r != "="]
-            return to_bytes(fixed), changes
-    raise RecordError("checksum does not match, even with %d look-alike fixes"
-                      % MAX_FIXES)
+                digits[flips[k][0]] = flips[k][1]
+            data = bytes.fromhex("".join(digits))
+            cost = min(extra, MAX_STRAY) + repair_cost
+            if data in best and best[data][0] <= cost:
+                continue
+            changes = ["removed %r at %d" % (text[i], i + 1) for i in removed]
+            changes += ["%r->%r at %d" % (c, d, i + 1)
+                        for i, (c, d) in enumerate(zip(payload, digits))
+                        if c.upper() != d]
+            if "%06X" % crc24(data) != "".join(HEX_OF[c][0] for c in printed_crc):
+                changes.append("checksum %s->%06X" % (printed_crc, crc24(data)))
+            best[data] = (cost, changes)
+    if not best:
+        raise RecordError("checksum does not match, even with %d repairs" % MAX_EDITS)
+    lowest = min(cost for cost, _ in best.values())
+    winners = [(data, changes) for data, (cost, changes) in best.items()
+               if cost == lowest]
+    if len(winners) > 1:
+        raise RecordError("%d different repairs match the checksum" % len(winners))
+    return winners[0]
 
 
 def matches_printed_crc(data, readings):
-    """Does data agree with the CRC printed on any reading of its line?"""
-    for _, crc_text, _ in readings:
-        choices = crc_choices(crc_text)
-        if choices and crc_fits(crc24(data), choices):
-            return True
+    """Could data be what the CRC printed on any reading of its line says?"""
+    crc = crc24(data)
+    return any(crc in crc_costs(text[-6:]) for text, _ in readings)
+
+
+def nearly_matches_printed_crc(data, readings, allowed=2):
+    """Does data's CRC differ from a printed CRC in at most `allowed` digits?
+    Used to confirm a line rebuilt from parity, which is already trustworthy;
+    the check only guards against a wrong repair elsewhere on the page."""
+    crc = "%06X" % crc24(data)
+    for text, _ in readings:
+        printed = text[-6:]
+        if len(printed) == 6:
+            misses = sum(1 for d, c in zip(crc, printed) if d not in HEX_OF[c])
+            if misses <= allowed:
+                return True
     return False
 
 
 # --- Parsing the OCR text -------------------------------------------------------
 
-NUM = r"[0-9OoQDIl|i!ZzSsGbBgq]+"
+NUM = r"[0-9OoQDIl|i!ZzSsGbBgqTY]+"
 HEADER_RE = re.compile(
     rf"page\s*({NUM})\s*of\s*({NUM})\W*"
     rf"(?:bytes\s*{NUM}\s*\W\s*{NUM}\s*of\s*({NUM})|(empty)\s*file)", re.I)
@@ -225,13 +286,17 @@ class Scan:
     def __init__(self):
         self.names = []
         self.headers = []        # (page, pages, size) from each readable line 2
+        self.segments = []       # (page from header or None, [(line_no, text)])
         self.readings = collections.defaultdict(lambda: collections.defaultdict(list))
         self.skipped = []        # text line numbers that were not understood
+        self.notes = []
+        self.problems = []
 
 
 def parse_text(text):
+    """First pass: file names, page headers, and the lines between headers."""
     scan = Scan()
-    page, last_slot, last_line = 0, None, None
+    segment = (None, [])
     for line_no, raw in enumerate(re.split(r"\r\n|[\n\r\f\v]", text), 1):
         line = unicodedata.normalize("NFKC", raw).strip()
         lower = line.lower()
@@ -249,26 +314,153 @@ def parse_text(text):
             if m:                                # line 2, not the footer
                 number, pages = read_number(m[1]), read_number(m[2])
                 size = 0 if m[4] else read_number(m[3])
-                page = number if number else page + 1
-                last_slot = None
                 if None not in (number, pages, size):
                     scan.headers.append((number, pages, size))
+                scan.segments.append(segment)
+                segment = (number, [])
             continue
         if lower.startswith("line#") or "crc-24" in lower:
             continue                             # line 3, the decoding key
-
         compact = re.sub(r"\s+", "", line).strip(SPECKS)
-        slot = read_number(compact[:2])
-        if len(compact) < 12 or slot is None or not 1 <= slot <= PARITY_SLOT:
+        if compact:
+            segment[1].append((line_no, compact))
+    scan.segments.append(segment)
+    return scan
+
+
+def payload_chars(page, slot, size):
+    """Hex digits expected on a line, or None if the page has no such line."""
+    if slot == PARITY_SLOT:
+        return 2 * CHUNK_BYTES
+    held = min(PAGE_BYTES, size - (page - 1) * PAGE_BYTES)
+    if 1 <= slot and (slot - 1) * CHUNK_BYTES < held:
+        return 2 * min(CHUNK_BYTES, held - (slot - 1) * CHUNK_BYTES)
+    return None
+
+
+def assemble(scan, size):
+    """Second pass: sort each segment's lines into records by page and line."""
+    page = 0
+    for header_page, items in scan.segments:
+        if header_page:
+            page = header_page - 1
+        if not items:
+            continue
+        if sum(1 for _, text in items if is_bare_number(text)) >= 3:
+            page = read_columns(scan, page, items, size)
+        else:
+            page = read_rows(scan, page, items, size)
+
+
+def is_bare_number(text):
+    number = read_number(text) if len(text) <= 2 else None
+    return number is not None and 1 <= number <= PARITY_SLOT
+
+
+def is_bare_crc(text):
+    return 6 <= len(text) <= 7 and all(HEX_OF[c] for c in text)
+
+
+def next_slot(page, last_slot, size):
+    """The line number that should follow last_slot on this page."""
+    if last_slot is None:
+        return 1
+    if last_slot == PARITY_SLOT:
+        return None
+    following = last_slot + 1
+    return following if payload_chars(page, following, size) else PARITY_SLOT
+
+
+def read_rows(scan, page, items, size):
+    """Usual OCR output: one "NN HEX CRC" record per line. Line numbers are
+    checked against their neighbours, so a misread number or a stray mark
+    before it does not misplace the line. Checksums that OCR moved into a
+    block of their own are matched back up in order."""
+    rows, loose_crcs = [], []
+    for line_no, text in items:
+        if len(text) < 10 and is_bare_crc(text):
+            loose_crcs.append(text)
+        elif len(text) >= 4 and (not rows or text != rows[-1][1]):
+            rows.append((line_no, text))         # (a line read twice is dropped)
+        else:
+            scan.skipped.append(line_no)
+
+    page += 1
+    last_slot = None
+    without_crc = []
+    for index, (line_no, text) in enumerate(rows):
+        expected = next_slot(page, last_slot, size)
+        slot = read_number(text[:2])
+        following = read_number(rows[index + 1][1][:2]) if index + 1 < len(rows) else None
+        if slot != expected and expected is not None and following is not None \
+                and following == next_slot(page, expected, size) \
+                and not (slot == 1 and following == 2):
+            # The next line carries on from `expected`: this number was misread.
+            full = 2 + payload_chars(page, expected, size) + 6
+            if read_number(text[1:3]) == expected and len(text) > full:
+                text = text[1:]                  # a stray mark before the number
+            slot = expected
+        elif slot is not None and last_slot is not None and slot < last_slot \
+                and slot <= 3:
+            page += 1                            # the next page's line 2 was lost
+        elif slot is None or (last_slot is not None and slot <= last_slot):
+            if expected is None:
+                scan.skipped.append(line_no)
+                continue
+            if read_number(text[1:3]) == expected:
+                text = text[1:]
+            slot = expected
+        if not 1 <= slot <= PARITY_SLOT:
             scan.skipped.append(line_no)
             continue
-        if compact == last_line:
-            continue                             # the same line read twice
-        if page == 0 or (last_slot is not None and slot <= last_slot):
-            page += 1                            # this page's line 2 was lost
-        scan.readings[page][slot].append((compact[2:-6], compact[-6:], line_no))
-        last_slot, last_line = slot, compact
-    return scan
+        last_slot = slot
+        chars = payload_chars(page, slot, size)
+        if chars is not None and len(text) - 2 <= chars + MAX_STRAY:
+            without_crc.append((page, slot, text[2:], line_no))
+        else:
+            scan.readings[page][slot].append((text[2:], line_no))
+
+    if without_crc and len(loose_crcs) == len(without_crc):
+        for (p, slot, payload, line_no), crc in zip(without_crc, loose_crcs):
+            scan.readings[p][slot].append((payload + crc, line_no))
+        scan.notes.append("page %d: OCR moved %d checksums away from their lines; "
+                          "matched them up in order" % (page, len(loose_crcs)))
+    else:
+        for p, slot, payload, line_no in without_crc:
+            scan.readings[p][slot].append((payload, line_no))
+    return page
+
+
+def read_columns(scan, page, items, size):
+    """OCR that split the page into columns: a block of bare line numbers,
+    then data, then checksums (each possibly in its own block, or data and
+    checksum together). Pieces are told apart by length and lined up again
+    in order."""
+    page += 1
+    numbers = [read_number(t) for _, t in items if is_bare_number(t)]
+    crcs = [t for _, t in items if not is_bare_number(t) and is_bare_crc(t)]
+    longs = [(n, t) for n, t in items if not is_bare_number(t) and not is_bare_crc(t)]
+
+    # A complete row for a line that has no bare number (often line 56).
+    for line_no, text in list(longs):
+        slot = read_number(text[:2])
+        expected = payload_chars(page, slot, size) if slot else None
+        if slot not in numbers and expected and len(text) - 2 >= expected + 4:
+            scan.readings[page][slot].append((text[2:], line_no))
+            longs.remove((line_no, text))
+
+    if len(longs) == len(numbers) and len(crcs) in (0, len(numbers)):
+        for k, (slot, (line_no, text)) in enumerate(zip(numbers, longs)):
+            scan.readings[page][slot].append((text + (crcs[k] if crcs else ""), line_no))
+        scan.notes.append("page %d: OCR split the page into columns; lined them up "
+                          "by position" % page)
+    else:
+        scan.problems.append(
+            "page %d: OCR split the page into columns (%d line numbers, %d data "
+            "pieces, %d checksums) that cannot be lined up; rerun OCR treating the "
+            "page as one block of text (for Tesseract: --psm 6)"
+            % (page, len(numbers), len(longs), len(crcs)))
+    return page
 
 
 # --- Restoring ---------------------------------------------------------------
@@ -288,9 +480,9 @@ def xor_chunks(chunks):
 def read_slot(readings, length):
     """Return (data, changes, None) or (None, None, reason) for one line."""
     found, reasons = {}, []
-    for payload, crc_text, _ in readings:
+    for text, _ in readings:
         try:
-            data, changes = decode_record(payload, crc_text, length)
+            data, changes = decode_record(text, length)
         except RecordError as e:
             reasons.append(str(e))
             continue
@@ -344,9 +536,8 @@ def restore_page(page, held, readings, notes, problems):
     if bad_data:
         slot = bad_data[0]
         chunk = rebuild(slot)
-        printed = readings.get(slot, [])
-        if chunk is None or (printed and not matches_printed_crc(chunk, printed)
-                             and any(crc_choices(c) for _, c, _ in printed)):
+        printed = [r for r in readings.get(slot, []) if len(r[0]) >= 6]
+        if chunk is None or (printed and not nearly_matches_printed_crc(chunk, printed)):
             problems.append("%s: %s, and rebuilding it from line 56 does not "
                             "match its checksum" % (where(slot), bad[slot]))
             return None
@@ -357,7 +548,7 @@ def restore_page(page, held, readings, notes, problems):
                      % (where(PARITY_SLOT), bad[PARITY_SLOT]))
     elif xor_chunks(data[s] for s in data if s != PARITY_SLOT) != data[PARITY_SLOT]:
         # Every line passed its checksum but parity disagrees: one of the
-        # corrected lines must be wrong. Find the one whose rebuild fits.
+        # repaired lines must be wrong. Find the one whose rebuild fits.
         fits = []
         for slot in (s for s in data if changed[s]):
             chunk = rebuild(slot)
@@ -365,17 +556,15 @@ def restore_page(page, held, readings, notes, problems):
                 fits.append((slot, chunk))
         if len(fits) != 1:
             problems.append("page %d: every line passes its checksum but line 56 "
-                            "parity does not match; check the corrected lines" % page)
+                            "parity does not match; check the repaired lines" % page)
             return None
         slot, chunk = fits[0]
         data[slot], changed[slot] = chunk, []
-        notes.append("%s: look-alike correction was wrong; rebuilt from line 56"
-                     % where(slot))
+        notes.append("%s: repair was wrong; rebuilt from line 56" % where(slot))
 
     for slot in sorted(changed):
         if changed[slot]:
-            fixes = ", ".join("%r->%r at %d" % (r, u, i) for i, r, u in changed[slot])
-            notes.append("%s: corrected %s" % (where(slot), fixes))
+            notes.append("%s: repaired %s" % (where(slot), ", ".join(changed[slot])))
     return b"".join(data[s] for s in range(1, used + 1))
 
 
@@ -387,18 +576,19 @@ def restore(text):
                           "so the file size is unknown")
     (pages, size), votes = collections.Counter(
         (total, size) for _, total, size in scan.headers).most_common(1)[0]
-    notes = []
+    if pages != max(1, (size + PAGE_BYTES - 1) // PAGE_BYTES):
+        raise DecodeError("headers say %d pages but %d bytes" % (pages, size))
+    assemble(scan, size)
+    notes = list(scan.notes)
     if votes != len(scan.headers):
         notes.append("page headers disagree; using the most common: "
                      "%d pages, %d bytes" % (pages, size))
-    if pages != max(1, (size + PAGE_BYTES - 1) // PAGE_BYTES):
-        raise DecodeError("headers say %d pages but %d bytes" % (pages, size))
     if scan.skipped:
         notes.append("ignored %d unrecognized text lines (%s)" % (
             len(scan.skipped), ", ".join(map(str, scan.skipped[:10]))
             + (", ..." if len(scan.skipped) > 10 else "")))
 
-    problems, parts = [], []
+    problems, parts = list(scan.problems), []
     for page in range(1, pages + 1):
         held = min(PAGE_BYTES, size - (page - 1) * PAGE_BYTES)
         if page not in scan.readings and held > 0:
@@ -472,6 +662,8 @@ def main(argv=None):
                         help="OCR text of the printed pages, or - for standard input")
     parser.add_argument("-o", "--output", metavar="OUTPUT", required=True,
                         help="file to create (must not already exist)")
+    parser.add_argument("-v", "--verbose", action="store_true",
+                        help="list every repaired line, not just how many")
     args = parser.parse_args(argv)
 
     def say(message):
@@ -490,8 +682,13 @@ def main(argv=None):
                 raise DecodeError("cannot open input %s: %s" % (args.input, e.strerror))
             input_path = args.input
         result = restore(raw.decode("utf-8", errors="replace"))
+        repairs = [n for n in result.notes if ": repaired " in n]
         for note in result.notes:
-            say("note: " + note)
+            if args.verbose or note not in repairs:
+                say("note: " + note)
+        if repairs and not args.verbose:
+            say("note: repaired OCR mistakes on %d line%s (-v lists them)"
+                % (len(repairs), "" if len(repairs) == 1 else "s"))
         write_new_file(args.output, result.data, input_path)
     except DecodeError as e:
         say("error: %s" % e)

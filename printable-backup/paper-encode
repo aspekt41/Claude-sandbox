@@ -8,19 +8,23 @@ Each page is 60 lines of at most 90 columns (US Letter, 10 pt Courier,
 
     line 1      File "<basename as JSON>"
     line 2      where the page fits, e.g.
-                Page 2 of 2 | Bytes 3301-5000 of 5000 | Lines 01-29 hold 1700 bytes
+                Page 2 of 2 | Bytes 2201-3000 of 3000 | Lines 01-20 hold 800 bytes
     line 3      a one-line decoding key:
-                LINE# BASE64 CRC | CRC-24/OpenPGP of decoded bytes | Line 56 = XOR 01-55
-    lines 4-58  data records 01..55:  NN BASE64 CRC   (blank line if unused)
-    line 59     parity record 56: XOR of the page's chunks, zero-padded to 60 bytes
+                LINE# HEX CRC | CRC-24/OpenPGP of decoded bytes | Line 56 = XOR 01-55
+    lines 4-58  data records 01..55:  NN HEX CRC   (blank line if unused)
+                HEX is 40 bytes as 80 uppercase hex digits (fewer on the last line)
+    line 59     parity record 56: XOR of the page's chunks, zero-padded to 40 bytes
     line 60     Page p of n
 
 Every line ends in LF. A single form feed separates pages (none after the
 last page). Python 3 standard library only.
+
+Hex (0-9, A-F) is used rather than Base64 because OCR reads it reliably:
+in tests with Tesseract, Base64 lines were almost never read exactly,
+while hex lines nearly always were.
 """
 
 import argparse
-import base64
 import errno
 import json
 import os
@@ -28,12 +32,12 @@ import stat
 import sys
 import tempfile
 
-CHUNK_BYTES = 60                           # raw bytes per data record
+CHUNK_BYTES = 40                           # raw bytes per data record
 DATA_SLOTS = 55                            # data records per page
-PAGE_BYTES = CHUNK_BYTES * DATA_SLOTS      # 3,300 raw bytes per page
+PAGE_BYTES = CHUNK_BYTES * DATA_SLOTS      # 2,200 raw bytes per page
 PARITY_SLOT = 56
 # Line 3: enough for a reader to turn the records back into the file.
-LEGEND = "LINE# BASE64 CRC | CRC-24/OpenPGP of decoded bytes | Line 56 = XOR 01-55"
+LEGEND = "LINE# HEX CRC | CRC-24/OpenPGP of decoded bytes | Line 56 = XOR 01-55"
 FORM_FEED = b"\x0c"
 
 
@@ -77,9 +81,8 @@ def page_count(size):
 
 
 def format_record(number, chunk):
-    """One record: two-digit number, Base64 of chunk, six-hex-digit CRC."""
-    payload = base64.b64encode(chunk).decode("ascii")
-    return "%02d %s %06X" % (number, payload, crc24(chunk))
+    """One record: two-digit number, chunk as uppercase hex, six-hex-digit CRC."""
+    return "%02d %s %06X" % (number, chunk.hex().upper(), crc24(chunk))
 
 
 def xor_parity(chunks):
