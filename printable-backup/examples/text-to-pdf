@@ -1,0 +1,134 @@
+#!/usr/bin/env python3
+"""text-to-pdf: lay out a paper-encode document as a printable PDF.
+
+Usage:  text-to-pdf DOCUMENT.txt -o DOCUMENT.pdf [--font COURIER.pfb]
+
+US Letter, half-inch margins, 10 pt Courier on 12 pt lines, one PDF page per
+form-feed-separated page. Characters are spaced exactly 6 pt apart, so a
+90-column line is 540 pt and fills the space between the margins. Text stays
+vector text, crisp at any zoom or printer resolution. The output is
+deterministic (no timestamps). Python 3 standard library only.
+
+Without --font the PDF names the standard Courier font and each viewer
+supplies its own, which may be any monospace look-alike. --font embeds a
+Type 1 Courier (.pfb), such as Courier 10 Pitch, so every viewer and
+printer shows the same glyphs; that costs about 40 KB.
+"""
+
+import argparse
+import re
+import sys
+import zlib
+
+PAGE_W, PAGE_H = 612, 792          # US Letter in points
+MARGIN, FONT_SIZE, LEADING = 36, 10, 12
+
+
+def pdf_string(text):
+    """A PDF literal string, escaping the characters PDF treats specially."""
+    escaped = text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+    return "(" + escaped + ")"
+
+
+def stream(body, **entries):
+    """A Flate-compressed stream object."""
+    data = zlib.compress(body, 9)
+    extra = "".join(" /%s %s" % item for item in entries.items())
+    return (b"<< /Length %d /Filter /FlateDecode%s >>\nstream\n"
+            % (len(data), extra.encode()) + data + b"\nendstream")
+
+
+def page_content(lines):
+    """The first baseline is one font size below the top margin (746 pt),
+    then one line every LEADING (the 60th at 38 pt)."""
+    ops = ["BT", "/F1 %d Tf" % FONT_SIZE, "%d TL" % LEADING,
+           "%d %d Td" % (MARGIN, PAGE_H - MARGIN - FONT_SIZE + LEADING)]
+    ops += [pdf_string(line) + " '" for line in lines]   # ' = next line, show
+    ops.append("ET")
+    return "\n".join(ops).encode("cp1252")
+
+
+def read_pfb(path):
+    """A .pfb font's clear-text, encrypted and trailer parts, and its name and box."""
+    with open(path, "rb") as f:
+        data = f.read()
+    parts, pos = [b"", b"", b""], 0
+    while data[pos] == 0x80 and data[pos + 1] in (1, 2):
+        length = int.from_bytes(data[pos + 2:pos + 6], "little")
+        part = 1 if data[pos + 1] == 2 else (0 if not parts[1] else 2)
+        parts[part] += data[pos + 6:pos + 6 + length]
+        pos += 6 + length
+    name = re.search(rb"/FontName\s*/(\S+)", parts[0])[1].decode()
+    box = [int(float(n)) for n in re.search(
+        rb"/FontBBox\s*[{\[]([^}\]]*)", parts[0])[1].split()]
+    return parts, name, box
+
+
+def font_objects(add, pfb_path):
+    """Add the font's objects; return the font dictionary's object number."""
+    if pfb_path is None:
+        return add(b"<< /Type /Font /Subtype /Type1 /BaseFont /Courier"
+                   b" /Encoding /WinAnsiEncoding >>")
+    parts, name, box = read_pfb(pfb_path)
+    font_file = add(stream(b"".join(parts), Length1=len(parts[0]),
+                           Length2=len(parts[1]), Length3=len(parts[2])))
+    descriptor = add(("<< /Type /FontDescriptor /FontName /%s /Flags 33"
+                      " /FontBBox [%d %d %d %d] /ItalicAngle 0 /Ascent %d /Descent %d"
+                      " /CapHeight %d /StemV 80 /FontFile %d 0 R >>"
+                      % (name, *box, box[3], box[1], box[3], font_file)).encode())
+    widths = " ".join(["600"] * 95)      # exactly 6 pt per character at 10 pt
+    return add(("<< /Type /Font /Subtype /Type1 /BaseFont /%s /FirstChar 32"
+                " /LastChar 126 /Widths [%s] /FontDescriptor %d 0 R"
+                " /Encoding /WinAnsiEncoding >>" % (name, widths, descriptor)).encode())
+
+
+def build_pdf(pages, title, pfb_path=None):
+    """pages: a list of pages, each a list of lines. Returns the PDF as bytes."""
+    objects = [None, None]             # 1: catalog, 2: page tree, filled in last
+
+    def add(body):
+        objects.append(body)
+        return len(objects)
+
+    font = font_objects(add, pfb_path)
+    kids = [add(b"<< /Type /Page /Parent 2 0 R /Contents %d 0 R >>"
+                % add(stream(page_content(lines)))) for lines in pages]
+    info = add(("<< /Title %s /Producer (text-to-pdf) >>" % pdf_string(title))
+               .encode("cp1252"))
+    objects[0] = b"<< /Type /Catalog /Pages 2 0 R >>"
+    objects[1] = (b"<< /Type /Pages /Count %d /Kids [%s] /MediaBox [0 0 %d %d]"
+                  b" /Resources << /Font << /F1 %d 0 R >> >> >>"
+                  % (len(kids), b" ".join(b"%d 0 R" % k for k in kids),
+                     PAGE_W, PAGE_H, font))
+
+    out = bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
+    offsets = []
+    for number, body in enumerate(objects, 1):
+        offsets.append(len(out))
+        out += b"%d 0 obj\n" % number + body + b"\nendobj\n"
+    xref = len(out)
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objects) + 1)
+    out += b"".join(b"%010d 00000 n \n" % offset for offset in offsets)
+    out += (b"trailer\n<< /Size %d /Root 1 0 R /Info %d 0 R >>\nstartxref\n%d\n%%%%EOF\n"
+            % (len(objects) + 1, info, xref))
+    return bytes(out)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="text-to-pdf",
+                                     description=__doc__.split("\n")[0])
+    parser.add_argument("document", help="paper-encode output")
+    parser.add_argument("-o", "--output", required=True, help="PDF to create")
+    parser.add_argument("--font", metavar="PFB", help="Type 1 Courier font to embed")
+    args = parser.parse_args(argv)
+    with open(args.document, encoding="utf-8") as f:
+        pages = [page.rstrip("\n").split("\n") for page in f.read().split("\f")]
+    first = pages[0][0]
+    title = first[5:].strip('"') if first.startswith("File ") else ""
+    with open(args.output, "xb") as f:
+        f.write(build_pdf(pages, title, args.font))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

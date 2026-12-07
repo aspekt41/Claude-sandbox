@@ -82,8 +82,10 @@ class TestRealOcr(unittest.TestCase):
         for number, page in enumerate(document.read_text().split("\f"), 1):
             png = self.tmp / ("page%d.png" % number)
             render_page(page.rstrip("\n"), FONT, seed=number).save(png, dpi=(DPI, DPI))
+            # One thread: Tesseract's thread pool can stall when CPUs are busy.
             texts.append(subprocess.run(["tesseract", str(png), "stdout", "--psm", "6"],
-                                        capture_output=True, text=True, check=True).stdout)
+                                        capture_output=True, text=True, check=True,
+                                        env=dict(os.environ, OMP_THREAD_LIMIT="1")).stdout)
         scan = self.tmp / "scan.txt"
         scan.write_text("\n".join(texts))
         restored = self.tmp / "restored"

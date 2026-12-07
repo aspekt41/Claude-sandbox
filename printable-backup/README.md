@@ -122,7 +122,8 @@ What the decoder tolerates:
   - a less likely reading of a look-alike (`0`/`D`, `8`/`B`, `E`/`F`, `I`→`9`, ...) costs 1;
   - any other single digit costs 2 (one per line);
   - removing a stray character costs 1 (up to two anywhere, or up to eight
-    that cannot be printed hex such as `.`, `O`, `S` or `é`).
+    that cannot be printed hex such as `.`, `O`, `S` or `é`, when the line has
+    few enough of those that the choices can be tried quickly).
 
   A repair is accepted only if exactly one result at the lowest cost matches
   the line's checksum. A misread checksum digit counts as an edit too.
@@ -164,6 +165,15 @@ archive, this README, and the encoder script itself, from 2 to 10 pages. On
 Courier pages Tesseract misread 20–60% of lines, depending on blur; nearly all
 were repaired, and the parity line covered the rest. An earlier Base64 version of
 the format could not be restored at all: 0 of 69 lines were read exactly.
+
+### Example PDFs
+
+[`examples/`](examples/) holds print-ready PDFs of this tool's own two
+scripts, encoded as they are and after 7-Zip compression. Compression cuts
+the decoder from 13 pages to 4. The folder also has `text-to-pdf`, a
+standard-library PDF writer, and a script that rebuilds the PDFs. All four
+PDFs were rasterized, run through Tesseract and decoded back to the exact
+scripts.
 
 ### Recovering one damaged line (by hand)
 
@@ -240,6 +250,7 @@ run longer for files of several hundred megabytes.
 
 ## Out of scope
 
-OCR itself (use any OCR tool and give its text to `paper-decode`), PDF
-generation, printer drivers, compression, encryption and any key-specific
-parsing.
+OCR itself (use any OCR tool and give its text to `paper-decode`), printer
+drivers, compression, encryption and any key-specific parsing. Compress or
+encrypt the file before encoding it if you want either. PDF output is only an
+example helper (`examples/text-to-pdf`), not part of the tools.
